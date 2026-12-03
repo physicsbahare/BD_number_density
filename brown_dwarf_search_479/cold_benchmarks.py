@@ -232,17 +232,45 @@ def lacy_models(a,filters,r,obs,E):
         rows.append(row)
     return {'archives':archive_info,'matched_rows':len(rows),'available_rows':{k:len(v) for k,v in records.items()},'rows':rows,'note':'Matched T,g,solar metallicity, NEQ model family, common 1RJ. No assumed equivalence of Lacy mixing to a specific Flame Kzz. No cloud population prior or extrapolation below 200 K.'}
 
+def selftest():
+    wf=np.linspace(1.,2.,101);tr=np.sin(np.linspace(0,np.pi,101))**2
+    w=np.linspace(.9,2.1,121);valid=np.ones(len(w),bool)
+    W,cov=band_weights(w,valid,wf,tr)
+    assert abs(cov-1)<1e-10 and abs(W.sum()-1)<1e-12
+    assert abs(W@np.full(len(w),3.)-3)<1e-12
+    valid[(w>1.4)&(w<1.6)]=False
+    _,bad=band_weights(w,valid,wf,tr)
+    assert bad<.99
+    F=np.array([1.,2.,3.,4.])*1e6
+    obs=F*1e-9*(10/DIST)**2*1.2**2
+    q=compare_obs(F,obs,np.ones(4))
+    assert abs(q['F444W_scaled_radius_RJ']-1.2)<1e-12
+    assert q['blue_color_rms_mag']<1e-12
+    obs[0]=np.nan;q=compare_obs(F,obs,np.ones(4))
+    assert q['delta_AB_after_F444W_scaling'][0] is None
+    print('PASS flat-Fnu band integration, missing throughput and radius/color diagnostic',flush=True)
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    for k in ['flame','calibration','filter-cache','response','models','cache','cloud-cache','out']:p.add_argument('--'+k,type=Path,required=True)
+    p.add_argument('--self-test',action='store_true')
+    for k in ['flame','calibration','filter-cache','response','models','cache','cloud-cache','out']:p.add_argument('--'+k,type=Path)
     p.add_argument('--download-clouds',action='store_true')
-    a=p.parse_args();a.out.mkdir(parents=True,exist_ok=False)
+    a=p.parse_args()
+    if a.self_test:selftest();return
+    if not all(getattr(a,k) for k in ['flame','calibration','filter_cache','response','models','cache','cloud_cache','out']):p.error('all path arguments required except for --self-test')
+    selftest()
+    a.out.mkdir(parents=True,exist_ok=False)
     a.cache.mkdir(parents=True,exist_ok=True);a.cloud_cache.mkdir(parents=True,exist_ok=True)
     val=validate_calibration(a.calibration)
+    if sha(a.response)!='a115abb6b348ebde95f1dafa602320bbe5e28dfcb6fa32bfefa8a7cd85c9ded9':raise ValueError('response library hash differs from verified cold run')
     with np.load(a.response,allow_pickle=False) as z:r={k:z[k] for k in z.files}
     if len(r['xy'])!=512 or len(np.unique(r['xy'],axis=0))!=512 or not np.array_equal(r['grid'],GRID):raise ValueError('unexpected response library')
     filters={};info={}
-    for b in BANDS:w,t,meta=profile(b,a.filter_cache);filters[b]=(w,t);info[b]=meta
+    prior=json.loads(a.calibration.read_text())
+    for b in BANDS:
+        w,t,meta=profile(b,a.filter_cache)
+        if meta['sha256']!=prior['filters'][b]['sha256']:raise ValueError('filter hash differs from validated calibration: '+b)
+        filters[b]=(w,t);info[b]=meta
     result={'status':'BENCHMARKS_NOT_POPULATION_RECALIBRATION','calibration':val,'response_sha256':sha(a.response),'filters':info,'errors':{}}
     fs=flame_rows(a)
     result['limitations']='All model comparisons at common 1RJ, no population reweighting. WISE template at observed absolute luminosity, not 1RJ. Model ranking uses colors normalized in F444W and is not an atmospheric retrieval. At least 99% filter throughput coverage required; if missing blue bands, report partial color comparison and no full selection prediction. No spectral covariance or variability model.'
