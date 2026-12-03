@@ -56,7 +56,7 @@ def binary_schema(p):
 def archive(p):
     out={'members_sample':[],'table_samples':[]}
     def keep(name):
-        return TABLE.search(name) and INTEREST.search(name) and not SPECTRUM.search(Path(name).name)
+        return TABLE.search(name) and (INTEREST.search(name) or re.search(r'photometr|evolut|cooling',p.name,re.I)) and not SPECTRUM.search(Path(name).name)
     if zipfile.is_zipfile(p):
         with zipfile.ZipFile(p) as z:
             members=z.infolist();out['members_total']=len(members)
