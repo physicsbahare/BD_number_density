@@ -17,7 +17,7 @@ BANDS=['F115W','F150W','F277W','F444W']
 RJ=7.1492e9
 PC=3.0856775814913673e18
 C=2.99792458e10
-TRAP=getattr(np,'trapezoid',np.trapz)
+TRAP=np.trapezoid if hasattr(np,'trapezoid') else np.trapz
 TARGETS=[(100,3.),(150,3.5),(200,3.75),(250,4.),(275,4.),(300,4.),(350,4.),(450,4.5),(1000,4.)]
 
 def profile(b,cache):
@@ -71,11 +71,14 @@ def main():
     catalog={}
     unmatched=[]
     for f in a.flame.rglob('spectra*.nc'):
-        m=pattern.search(f.name)
+        m=pattern.search(f.stem)
         if not m:
             if len(unmatched)<30:unmatched.append(str(f))
             continue
-        T,grav,mh,co=map(float,m.groups());g=np.log10(grav*100)
+        try:T,grav,mh,co=map(float,m.groups());g=np.log10(grav*100)
+        except ValueError:
+            if len(unmatched)<30:unmatched.append(str(f))
+            continue
         if co!=1 or mh not in (0.,-.5,-1.):continue
         kz=re.search(r'(?:log_?kzz|kzz)_?([+-]?[0-9.]+)',f.stem,re.I)
         # Avoid inferring ambiguous chemical identity; eq if no Kzz
