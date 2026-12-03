@@ -118,3 +118,18 @@ mkdir -p "$RUN"
 "$PY" "$CODE/test_depth_pilot_fast.py" && nohup "$PY" -u "$CODE/depth_pilot_fast.py" --project "$PWD" --zk /mnt/E_202/JWST/Zhenkai --out "$RUN" > "$RUN/run.log" 2>&1 < /dev/null &
 ```
 Use same RUN path to resume. Do not run concurrent instances into same output directory. No completed science count.
+
+
+## Update: 2026-12-03, sequential depth pilot completed on Vertecs
+
+Received depth_pilot.json SHA256 55f25f2a9e195daf7181256a37df65ffae2c99c05e299d3ec689da6c524b2630, io_method strip-pilot-v2. Full historical stages reproduced: 574383 F444W corrected SNR>5 before quality, 2765 with measured colors and use_phot, 1505 with m444<27, 479 with F115W SNR>=2, 42 weak F277W. Combined with prior exact ID match, final selection and historical count stages are empirically reproduced. Historical selection script itself still not located; redundant F150W/F277W validity requirements cannot be identified by IDs alone.
+
+Uniform sampled physical coverage: 48473/80000 common centers, 0.5344869778 +/- 0.0015239949 deg2 (MC SE only); 1924.1531 arcmin2. Per band F115W 0.5360748, F150W 0.5358102, F277W 0.5348619, F444W 0.5345090 deg2. WHT inclusion did not change intersection. This is center coverage before bright-star/quality mask and aperture support, not final selection-matched footprint.
+
+2336/2400 isolated blank stamps valid. Local-annulus robust sigma at .32 aperture: 9.5529,6.9129,3.5766,4.5015 nJy; .48:17.6711,12.6629,6.3852,7.6397. Raw flux median .32: -3.1596,-2.2721,0.2759,0.4908 nJy. Normalized local Pearson correlation .32: r115,277=.7863; r115,444=.7472; r277,444=.9017. Strong positive covariance may include confusion/outlier effects; do not interpret as instrument covariance alone. Use native raw aperture residuals and joint empirical vectors; evaluate trimming and spatial split. Do not replace catalog corrected SNR denominators with empirical scatter without modeling both separately.
+
+1138 independent catalog controls: raw aperture flux recovered/catalog median .98482,.99022,.99658,.99837; raw ERR quadrature/catalog error .95429,.95985,.96730,.96807. Tight differences plausibly due to foreground extinction and SEP variance convention (not yet isolated). Local annulus subtraction broadens differences and is not the native convention. Total correction median 1.51907754 in .32 controls, p84 2.36591; normalized PSF .32 encircled fraction .70186017, so simple inverse fraction 1.4248 is not catalog correction. Need ETC EE normalization and Kron variation. PSF has negative pixels; cannot directly use signed PSF as Poisson intensity.
+
+Added native_validation.py (debff59bd49f68ad265d88e3e8c3addebadd24aa), reuses compact cached vectors, checks raw/local and trimmed covariance by depth and spatial parity, reconstructs original EE normalization, and measures five apertures with sep_pjw on 48 catalog controls and 96 cached blank locations via contiguous 55-row reads only. Computes G23 extinction correction from existing catalog EBV; does not fetch dust maps. It requires locally missing packages; install into separate project dependency directory with no dependency updates, not into shared environment. sep-pjw 1.3.8 is available publicly (original notebook exact installed version unknown); validate numerical equivalence before calling it native-equivalent. Real run pending. No full-field rescan or injection or population count in this step.
+
+Next gate: native flux/error ratios, actual raw residual distributions, EE correction and package compatibility. Further work: exact masks including native artifact rule, area-weighted depth map with cached blocks, targeted injection/detection and population benchmark. Final counts remain uncomputed.
