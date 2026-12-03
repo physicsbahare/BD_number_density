@@ -73,7 +73,10 @@ def check_volume_basis():
     l,b=galactic_lb();a,t,h=local_component_densities(1.)
     def den(d):
         return np.array([disk_rho(d,l,b,a,2600.,187.),disk_rho(d,l,b,t,3600.,900.),halo_rho(d,l,b,h)])
-    r=np.array([.001,1.,100.,500.]);v=vol_functions(1500.)
+    r=np.array([.001,1.,100.,500.])
+    # Derive numerical lookup support from the farthest test model and
+    # faintest tested magnitude, not a fixed distance cap.
+    v=vol_functions(r.max()*10**(.2*(GRID.max()-25)))
     P=np.random.default_rng(479).uniform(0,1,len(GRID))
     for lower,upper in [(12,27),(20,27),(12,27.5)]:
         actual=np.einsum('nmc,m->nc',volume_weights(r,v,upper,lower),P)
