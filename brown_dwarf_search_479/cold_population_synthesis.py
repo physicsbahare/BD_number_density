@@ -34,7 +34,7 @@ def validate_tracks(data):
     a=np.column_stack([data[k] for k in cols])
     if len(a)<4 or not np.isfinite(a).all() or np.any(a<=0):raise ValueError('invalid evolution values')
     if np.unique(a[:,:2],axis=0).shape[0]!=len(a):raise ValueError('duplicate mass-age rows: use one composition/chemistry')
-    if np.any((a[:,0]>.2)|(a[:,1]>20)|(a[:,2]>10000)|(a[:,3]<.1)|(a[:,3]>10)):raise ValueError('unexpected units/values; verify source mapping')
+    if np.any((a[:,0]>.2)|(a[:,1]>20)|(a[:,2]>10000)|(a[:,3]<.1)|(a[:,3]>30)):raise ValueError('unexpected units/values; verify source mapping')
     logg=np.log10(G*a[:,0]*MSUN_G/(a[:,3]*RJ_CM)**2)
     if 'logg_cgs' in data:
         delta=np.abs(logg-data['logg_cgs'])
@@ -69,31 +69,55 @@ def track_grid(data,mass,age):
     return T,R,g
 
 def quadrature(data,alpha,min_mj,age_min,age_max,n,age_prior='constant',max_msun=.075):
-    # Exact cell integrals of the IMF; midpoint in log mass and log age
-    # for mapping the continuous cells to tracks. Resolution convergence
-    # is quantified by n and 2n, not by assuming exact bin boundaries.
-    me=np.geomspace(min_mj*MJ_MSUN,max_msun,n+1)
+    """Integrate on the supported part of the requested mass-age rectangle.
+    Split mass cells at every original track mass, clip age cells to the
+    intersection of both neighboring tracks, and preserve full-prior weights.
+    Missing probability is recorded, never silently renormalized or extrapolated.
+    """
+    keys=validate_tracks(data)
+    low=min_mj*MJ_MSUN; high=max_msun
+    if low<keys[0] or high>keys[-1] or low>=high or age_min>=age_max:
+        raise ValueError('mass/age scenario outside admissible range')
+    me=np.unique(np.r_[np.geomspace(low,high,n+1),keys[(keys>low)&(keys<high)]])
     ae=np.geomspace(age_min,age_max,n+1)
-    if me[0]>=me[-1] or age_min>=age_max:raise ValueError('invalid scenario domain')
-    # Check endpoints, not merely quadrature midpoints.
-    validate_tracks(data)
-    track_grid(data,np.array([me[0],me[-1]]),np.array([ae[0],ae[-1]]))
-    m=np.sqrt(me[:-1]*me[1:]);age=np.sqrt(ae[:-1]*ae[1:])
+    m=np.sqrt(me[:-1]*me[1:])
     if abs(alpha-1)<1e-12:wm=np.diff(np.log(me))
     else:wm=np.diff(me**(1-alpha))/(1-alpha)
-    if age_prior=='constant':wa=np.diff(ae)
-    elif age_prior=='old_weighted':
-        # Illustrative smooth alternative: birthrate proportional to age.
-        # Not the exact Raghu et al. late-burst functional form.
-        wa=np.diff(ae**2)/2
+    wm/=wm.sum()
+    if age_prior=='constant':primitive=lambda x:x
+    elif age_prior=='old_weighted':primitive=lambda x:x*x/2
     else:raise ValueError(age_prior)
-    w=wm[:,None]*wa[None,:];w/=w.sum()
-    T,R,g=track_grid(data,m,age)
-    p=np.histogram(T,bins=EDGES,weights=w)[0]
-    below=float(w[T<EDGES[0]].sum());above=float(w[T>EDGES[-1]].sum())
-    # np.histogram includes rightmost endpoint, which is counted explicitly.
-    if abs(p.sum()+below+above-1)>1e-10:raise RuntimeError('mass-age probability not conserved')
-    return dict(mass=m,age=age,T=T,R=R,g=g,w=w,p=p,below50=below,above2250=above)
+    norm=primitive(age_max)-primitive(age_min)
+    shape=(len(m),n); T=np.full(shape,np.nan);R=T.copy();age=T.copy();w=np.zeros(shape)
+    k=np.clip(np.searchsorted(keys,m,side='right')-1,0,len(keys)-2)
+    tracks={}
+    for i in np.unique(np.r_[k,k+1]):
+        ix=np.flatnonzero(data['mass_msun']==keys[i]);ix=ix[np.argsort(data['age_gyr'][ix])]
+        t=data['age_gyr'][ix]
+        if len(t)<2:raise ValueError('insufficient original track points')
+        arr=np.column_stack([data['teff_K'][ix],data['radius_rjup'][ix]])
+        tracks[i]=(t[0],t[-1],PchipInterpolator(np.log(t),np.log(arr),axis=0,extrapolate=False))
+    for i in np.unique(k):
+        rows=np.flatnonzero(k==i);a0,a1,fa=tracks[i];b0,b1,fb=tracks[i+1]
+        left=np.maximum(ae[:-1],max(a0,b0));right=np.minimum(ae[1:],min(a1,b1))
+        ok=right>left
+        if not np.any(ok):continue
+        cols=np.flatnonzero(ok);tt=np.sqrt(left[ok]*right[ok])
+        wa=(primitive(right[ok])-primitive(left[ok]))/norm
+        aa=fa(np.log(tt));bb=fb(np.log(tt))
+        frac=(np.log(m[rows])-np.log(keys[i]))/(np.log(keys[i+1])-np.log(keys[i]))
+        v=np.exp((1-frac[:,None,None])*aa[None,:,:]+frac[:,None,None]*bb[None,:,:])
+        if not np.isfinite(v).all():raise ValueError('interpolation outside supported track')
+        ix=np.ix_(rows,cols)
+        T[ix]=v[:,:,0];R[ix]=v[:,:,1];age[ix]=tt[None,:];w[ix]=wm[rows,None]*wa[None,:]
+    valid=w>0
+    supported=float(w.sum());missing=max(0.,1-supported)
+    if supported<=0:raise ValueError('no track support')
+    g=np.log10(G*m[:,None]*MSUN_G/(R*RJ_CM)**2)
+    p=np.histogram(T[valid],bins=EDGES,weights=w[valid])[0]
+    below=float(w[valid&(T<EDGES[0])].sum());above=float(w[valid&(T>EDGES[-1])].sum())
+    if abs(p.sum()+below+above+missing-1)>1e-10:raise RuntimeError('mass-age probability not conserved')
+    return dict(mass=m,age=age,T=T,R=R,g=g,w=w,p=p,below50=below,above2250=above,supported=supported,missing=missing)
 
 def normalize(q,fit_hi):
     p=q['p'][5:]
@@ -109,7 +133,7 @@ def normalize(q,fit_hi):
     cold=[]
     for i in range(5):
         cold.append({'temperature_K':[float(EDGES[i]),float(EDGES[i+1])],'local_density_pc3':float(rho[i]),'normalization_only_sd_pc3':float(err[i]),'population_probability':float(q['p'][i])})
-    return {'fit_bins_K':[[float(a),float(b)] for a,b in zip(EDGES[5:-1][fit],EDGES[6:][fit])],'density_amplitude_pc3':A,'amplitude_stat_sd_pc3':Aerr,'chi2':chi,'dof':int(fit.sum()-1),'reduced_chi2':chi/(fit.sum()-1),'cold_bins':cold,'cold_total_pc3':float(rho[:5].sum()),'below50_model_density_pc3':A*q['below50'],'above2250_model_density_pc3':A*q['above2250'],'warm_check':[{ 'temperature_K':[float(a),float(b)],'predicted_density_pc3':float(r),'observed_density_pc3':float(obs),'observed_sigma_pc3':float(s) if np.isfinite(s) else None,'lower_limit':bool(not np.isfinite(s))} for a,b,r,obs,s in zip(EDGES[5:-1],EDGES[6:],rho[5:],RHO,SIGMA)],'cold300_450_lower_limit_ratio':float(rho[5]/RHO[0])}
+    return {'supported_probability':q['supported'],'unsupported_probability':q['missing'],'unsupported_density_at_fixed_amplitude_pc3':A*q['missing'],'cold_total_plus_all_unsupported_at_fixed_amplitude_pc3':float(rho[:5].sum()+A*q['missing']),'fit_bins_K':[[float(a),float(b)] for a,b in zip(EDGES[5:-1][fit],EDGES[6:][fit])],'density_amplitude_pc3':A,'amplitude_stat_sd_pc3':Aerr,'chi2':chi,'dof':int(fit.sum()-1),'reduced_chi2':chi/(fit.sum()-1),'cold_bins':cold,'cold_total_pc3':float(rho[:5].sum()),'below50_model_density_pc3':A*q['below50'],'above2250_model_density_pc3':A*q['above2250'],'warm_check':[{ 'temperature_K':[float(a),float(b)],'predicted_density_pc3':float(r),'observed_density_pc3':float(obs),'observed_sigma_pc3':float(s) if np.isfinite(s) else None,'lower_limit':bool(not np.isfinite(s))} for a,b,r,obs,s in zip(EDGES[5:-1],EDGES[6:],rho[5:],RHO,SIGMA)],'cold300_450_lower_limit_ratio':float(rho[5]/RHO[0])}
 
 def selftest():
     # Toy analytic T(M,t), R(M,t). This tests interpolation and accounting,
@@ -119,13 +143,24 @@ def selftest():
     T=1000*(M/.02)**.55*A**(-.25)
     d={'mass_msun':M.ravel(),'age_gyr':A.ravel(),'teff_K':T.ravel(),'radius_rjup':np.ones(M.size)}
     q=quadrature(d,.5,3.,.1,10.,128)
-    assert np.max(np.abs(q['T']/(1000*(q['mass'][:,None]/.02)**.55*q['age'][None,:]**(-.25))-1))<1e-11
+    assert np.max(np.abs(q['T']/(1000*(q['mass'][:,None]/.02)**.55*q['age']**(-.25))-1))<1e-11
     z=normalize(q,1050)
     assert z['cold_total_pc3']>=0 and z['dof']==3
     try:quadrature(d,.5,.01,.1,10.,32)
     except ValueError:pass
     else:raise AssertionError('out-of-domain mass silently extrapolated')
-    print('PASS analytic cooling interpolation, probability conservation, normalization and extrapolation rejection')
+    # Remove late rows from every track; age support becomes incomplete.
+    mask=d['age_gyr']<=7.
+    short={k:v[mask] for k,v in d.items()}
+    qs=quadrature(short,.5,3.,.1,10.,128)
+    last=short['age_gyr'].max()
+    assert abs(qs['missing']-(10-last)/9.9)<1e-12
+    assert np.isfinite(qs['T'][qs['w']>0]).all()
+    assert np.isnan(qs['T'][qs['w']==0]).all()
+    # Valid large young radii must not cause a global unit failure.
+    d['radius_rjup'][0]=14.323
+    validate_tracks(d)
+    print('PASS analytic interpolation, exact missing prior accounting, large young radii, normalization and extrapolation rejection')
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -149,8 +184,9 @@ def main():
     scenarios=[('reference',.5,5.,.1,10.,'constant',1050)]
     scenarios += [(f'cutoff_{m:g}MJ',.5,m,.1,10.,'constant',1050) for m in (1.,3.,10.)]
     scenarios += [(f'alpha_{x:g}',x,5.,.1,10.,'constant',1050) for x in (.3,.6,.8)]
-    scenarios += [('age_min_0p01',.5,5.,.01,10.,'constant',1050),('old_weighted',.5,5.,.1,10.,'old_weighted',1050),('normalization_1350',.5,5.,.1,10.,'constant',1350)]
-    result={'status':'CONDITIONAL_LOCAL_DENSITY_SYNTHESIS_NOT_SURVEY_COUNT','canonical_tracks_sha256':digest,'provenance':prov,'track_mass_range_msun':[float(masses[0]),float(masses[-1])],'temperature_bins_K':EDGES.tolist(),'nodes_per_axis':[a.nodes,2*a.nodes],'scenarios':{},'assumptions':'One composition track family; reference alpha=.5, minimum mass 5 MJ, max .075 Msun, constant birthrate age .1-10 Gyr; alternatives illustrative. Fit measured complete bins by weighted least squares, ignore endpoint lower limits in fit. Errors on amplitude only; no model, age, IMF or binary uncertainty included. No extrapolation outside mass-age support. No photometric survey expectation computed here.'}
+    scenarios += [('age_min_0p01',.5,5.,.01,10.,'constant',1050),('old_weighted',.5,5.,.1,10.,'old_weighted',1050),('normalization_1350',.5,5.,.1,10.,'constant',1350),('supported_8Gyr',.5,5.,.1,8.,'constant',1050)]
+    scenarios += [(f'common5Gyr_cutoff_{m:g}MJ',.5,m,.1,5.,'constant',1050) for m in (1.,3.,5.,10.)]
+    result={'status':'CONDITIONAL_LOCAL_DENSITY_SYNTHESIS_NOT_SURVEY_COUNT','canonical_tracks_sha256':digest,'provenance':prov,'track_mass_range_msun':[float(masses[0]),float(masses[-1])],'temperature_bins_K':EDGES.tolist(),'nodes_per_axis':[a.nodes,2*a.nodes],'scenarios':{},'assumptions':'One composition track family; reference alpha=.5, minimum mass 5 MJ, max .075 Msun, constant birthrate age .1-10 Gyr; alternatives illustrative. Fit measured complete bins by weighted least squares, ignore endpoint lower limits in fit. Errors on amplitude only; no model, age, IMF or binary uncertainty included. No extrapolation outside mass-age support; missing probability retained and reported, normalization uses supported contributions only. The missing density at fixed amplitude is a diagnostic, not a full confidence bound. 8 Gyr and common 5 Gyr runs are support-limited sensitivity scenarios, not new physical age estimates. No photometric survey expectation computed here.'}
     for name,alpha,mmin,amin,amax,prior,hi in scenarios:
         params={'alpha':alpha,'minimum_mass_MJ':mmin,'maximum_mass_msun':.075,'age_Gyr':[amin,amax],'age_prior':prior,'normalization_upper_K':hi}
         try:
@@ -161,13 +197,13 @@ def main():
             result['scenarios'][name]={'parameters':params,'status':'UNSUPPORTED','reason':str(e)}
             print(name,'UNSUPPORTED',e,flush=True);continue
         err=np.array([r['local_density_pc3'] for r in f['cold_bins']])-np.array([r['local_density_pc3'] for r in c['cold_bins']])
-        result['scenarios'][name]={'parameters':params,'status':'COMPUTED','fine':f,'coarse':c,'density_resolution_delta_pc3':err.tolist()}
+        result['scenarios'][name]={'parameters':params,'status':'COMPUTED','support_status':'COMPLETE' if fine['missing']<1e-10 else 'PARTIAL_TRACK_SUPPORT','fine':f,'coarse':c,'density_resolution_delta_pc3':err.tolist()}
         cold=(fine['T']>=50)&(fine['T']<300)
         ii,jj=np.nonzero(cold)
         # Keep joint mass-age-temperature-radius-gravity probability mass for
         # later atmosphere interpolation, not independent marginal averages.
-        np.savez_compressed(a.out/(name+'_cold_cells.npz'),mass_msun=fine['mass'][ii],age_gyr=fine['age'][jj],teff_K=fine['T'][ii,jj],radius_rjup=fine['R'][ii,jj],logg_cgs=fine['g'][ii,jj],density_weight_pc3=fine['w'][ii,jj]*f['density_amplitude_pc3'])
-        print(name,'rho50_300',f['cold_total_pc3'],'chi2/dof',f['reduced_chi2'],flush=True)
+        np.savez_compressed(a.out/(name+'_cold_cells.npz'),mass_msun=fine['mass'][ii],age_gyr=fine['age'][ii,jj],teff_K=fine['T'][ii,jj],radius_rjup=fine['R'][ii,jj],logg_cgs=fine['g'][ii,jj],density_weight_pc3=fine['w'][ii,jj]*f['density_amplitude_pc3'])
+        print(name,'rho50_300',f['cold_total_pc3'],'chi2/dof',f['reduced_chi2'],'unsupported prior',f['unsupported_probability'],flush=True)
     with (a.out/'cold_population_density.json').open('x') as f:json.dump(result,f,indent=2,allow_nan=False)
     if result['scenarios']['reference']['status']!='COMPUTED':raise RuntimeError('reference unsupported; inspect report, no adopted density')
     print('DONE',a.out,flush=True)
