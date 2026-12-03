@@ -88,7 +88,11 @@ def metrics(F,r,lookup=None):
     return {'flux_10pc_njy':F.tolist(),'absolute_AB':mag.tolist(),'colors_115_277_444':[float(mag[0]-mag[2]),float(mag[2]-mag[3]),float(mag[0]-mag[3])],'reach_m27_pc':float(d27),'reach_F115W_2sigma_pc':float(10*np.sqrt(F[0]/(2*18.771))),'parent_effective_volume_pc3_by_component':parent.tolist(),'selected_effective_volume_pc3_by_component':selected.tolist(),'selected_volume_fraction':float(selected.sum()/parent.sum()),'zero_blue_effective_volume_pc3':float((zero@W).sum()),'bright_m20_allpass_volume_pc3':float(v(np.array([d25*.1])).sum()),'response_domain':'true m20–27; no saturation, no extrapolation'}
 
 def observed(a,filters,r):
-    path=download(CDS,a.cache/'wise0855_fig3.dat',1024*1024)
+    source=CDS
+    try:path=download(source,a.cache/'wise0855_fig3.dat',1024*1024)
+    except (OSError,ValueError):
+        source='https://cdsarc.u-strasbg.fr/ftp/J/AJ/167/5/fig3.dat'
+        path=download(source,a.cache/'wise0855_fig3.dat',1024*1024)
     # Exact CDS fixed-width format: Wave 1–9 um, Flux 11–22 Jy,
     # e_Flux 24–34 Jy. Blank values retained as NaN.
     def number(s):
@@ -99,7 +103,7 @@ def observed(a,filters,r):
     rows=rows[np.argsort(rows[:,0])];w=rows[:,0]*1e-4
     if np.any(np.diff(w)<=0):raise ValueError('nonunique wavelengths')
     F=rows[:,1];E=rows[:,2];valid=np.isfinite(F)&np.isfinite(E)&(E>=0)
-    result={'source':CDS,'sha256':sha(path),'n':len(w),'distance_pc':DIST,'distance_error_pc':DIST_ERR,'bands':{},'notes':'Independent-sample error only; spectral covariance, calibration and variability not included. Band integration excludes missing sample intervals. No negative flux clipping; no bandpass extrapolation.'}
+    result={'source':source,'sha256':sha(path),'n':len(w),'distance_pc':DIST,'distance_error_pc':DIST_ERR,'bands':{},'notes':'Independent-sample error only; spectral covariance, calibration and variability not included. Band integration excludes missing sample intervals. No negative flux clipping; no bandpass extrapolation.'}
     obs=[];errors=[]
     for b in BANDS:
         weights,cov=band_weights(w,valid,*filters[b])
@@ -133,10 +137,12 @@ def flame_rows(a):
 def compare_obs(F,obs,E):
     # F at 10pc, 1RJ. Normalize to observed F444W only to separate shape
     # from radius. This is a colour diagnostic, not an atmospheric retrieval.
-    if not np.isfinite(obs).all() or np.any(obs<=0):return {}
+    good=np.isfinite(obs)&(obs>0)
+    if not good[3] or not np.any(good[:3]) or not np.isfinite(F).all() or np.any(F<=0):return {}
     pred=F*1e-9*(10/DIST)**2
-    R=np.sqrt(obs[3]/pred[3]);res=-2.5*np.log10(pred*R**2/obs)
-    return {'F444W_scaled_radius_RJ':float(R),'delta_AB_after_F444W_scaling':res.tolist(),'three_blue_color_rms_mag':float(np.sqrt(np.mean(res[:3]**2)))}
+    R=np.sqrt(obs[3]/pred[3]);res=np.full(4,np.nan)
+    res[good]=-2.5*np.log10(pred[good]*R**2/obs[good])
+    return {'F444W_scaled_radius_RJ':float(R),'radius_distance_only_sd_RJ':float(R*DIST_ERR/DIST),'delta_AB_after_F444W_scaling':[float(x) if np.isfinite(x) else None for x in res],'blue_bands_used':[b for b,v in zip(BANDS[:3],good[:3]) if v],'blue_color_rms_mag':float(np.sqrt(np.mean(res[:3][good[:3]]**2)))}
 
 def elf_file(a,mh):
     name=f'flux_zp25_JWST_m{mh:+.1f}.dat'
@@ -239,18 +245,20 @@ def main():
     for b in BANDS:w,t,meta=profile(b,a.filter_cache);filters[b]=(w,t);info[b]=meta
     result={'status':'BENCHMARKS_NOT_POPULATION_RECALIBRATION','calibration':val,'response_sha256':sha(a.response),'filters':info,'errors':{}}
     fs=flame_rows(a)
+    result['limitations']='All model comparisons at common 1RJ, no population reweighting. WISE template at observed absolute luminosity, not 1RJ. Model ranking uses colors normalized in F444W and is not an atmospheric retrieval. At least 99% filter throughput coverage required; if missing blue bands, report partial color comparison and no full selection prediction. No spectral covariance or variability model.'
     obs=np.full(4,np.nan);E=obs.copy()
     try:
         result['WISE0855'],obs,E=observed(a,filters,r)
         print('WISE0855 COMPLETE',flush=True)
     except Exception as e:result['errors']['WISE0855']=repr(e)
     # Compare all Flame 250–300 K rows to the observed four-band template.
-    if np.isfinite(obs).all() and np.all(obs>0):
+    if np.isfinite(obs[3]) and obs[3]>0 and np.any(np.isfinite(obs[:3])&(obs[:3]>0)):
         out=[]
         for _,q in fs[(fs.Teff>=250)&(fs.Teff<=300)].iterrows():
             F=q[BANDS].to_numpy(float)
             out.append({'Teff':float(q.Teff),'logg':float(q['log(g)']),'mh':float(q.mh),'chem':q.chem,'logkzz':float(q['log(kzz)']) if q.chem=='deq' else None,**compare_obs(F,obs,E)})
-        result['WISE0855_Flame_color_comparison']=sorted(out,key=lambda x:x['three_blue_color_rms_mag'])
+        result['WISE0855_Flame_color_comparison']=sorted(out,key=lambda x:x['blue_color_rms_mag'])
+    (a.out/'cold_benchmarks.json').write_text(json.dumps(result,indent=2,allow_nan=False))
     for key,fun in [('Elf_overlap',lambda:elf_compare(a,fs,r)),('water_clouds',lambda:lacy_models(a,filters,r,obs,E))]:
         try:result[key]=fun();print(key,'COMPLETE',flush=True)
         except Exception as e:result['errors'][key]=repr(e);print(key,'FAILED',repr(e),flush=True)
