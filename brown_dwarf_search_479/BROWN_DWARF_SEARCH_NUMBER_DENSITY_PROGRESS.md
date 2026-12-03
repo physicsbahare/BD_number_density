@@ -66,3 +66,21 @@ git -C "$REF" pull --ff-only
 ```
 
 Next gate: inspect actual ID differences, original selection provenance, corrected uncertainties and sparse WCS diagnostics. No science count yet.
+
+
+## Update: 2026-12-03, real full-catalog audit received
+
+Audit SHA256 eee3d4b0b9fef353e1ccd4ab0d29803e273c47042c28e1218836c29f35b4c3ba. Full 3,280,023 unique parent IDs scanned. Positive measured color-band flux, catalog AB colors, use_phot==1, F444W<27, corrected SNR115>=2 and SNR444>5 reproduce all 479 IDs in BOTH frozen rosters (zero missing/extra), including all 42 weak F277W sources. Omitting use_phot returns 531, i.e. 52 extras. Requiring valid positive errors in all four or three color bands gives the same final roster; historical quality distinctions not identified from final IDs alone. Intermediate audit counts 288805 -> 6613 -> 479 differ from historical 2765 -> 1505 -> 479 because early F444W SNR requirement likely applied earlier; test order explicitly, not tune thresholds. Original selection script still not recovered. Crossmatch roster hash agrees exactly with 02A historical manifest (1c988534ce895a245a7e8fd73c8a4a3b5b602708048dcd9c32cb24b5e2f664de); stellar-locus roster hash differs from its old freeze manifest but ID sets are identical.
+
+Millions of matching adaptive aperture flux comparisons per band and positive flux magnitudes had zero mismatches. Sampled new_e/e p16/median/p84 constant factors F115W 1.48, F150W 1.49, F277W 2.74, F444W 2.42; not independently calibrated empirical background noise yet. Notebook found at F444W_catalog_update/JWST_photometry_v13_F444W_detection_NTHU.ipynb; source content still needed.
+
+F444W ERR confirmed float32 payload complete, last pixel readable, zero bytes after payload; only required 1080 bytes padding absent. F444W SCI-to-ERR header transform max 0.14845 pixel on 25 grid positions; three blue bands header offsets (-44052,-51230) pixels, but sparse aperture checks at identical catalog/F444W pixel indices give median recovered/catalog raw aperture ratios 0.691/0.696/0.662/0.665, whereas own blue WCS gives near zero. Supports common array indexing with erroneous blue WCS header; not precision photometry registration proof. Do not physically shift maps using erroneous headers. Three PSF copies byte-identical; sum 0.9999998387. Prior morphology experiment 9215 injected / 1843 blanks was fixed-center single-band, no source photon noise or blind extraction; cannot import its completeness. F444W ERR units and WHT meaning remain unresolved. No mask, calibrated depth or scientific count adopted.
+
+Added depth_pilot.py in commit d8b0bb23255f982550de51826941a98ba593a042: export notebook source only, repeat stage counts with F444W SNR first, sample preliminary common valid pixel area (80k), sample up to 2400 joint blank residual vectors and separate real catalog controls, measure PSF encircled energy. Assumed .32/.48 aperture diameters and provisional F444W ERR conversion explicitly labeled, no final mask or completeness. Real run pending. Resume from project root:
+
+```bash
+git -C number_density_reference_479 pull --ff-only
+/mnt/bahareh/miniforge3/envs/phd/bin/python number_density_reference_479/brown_dwarf_search_479/depth_pilot.py --project "$PWD" --zk /mnt/E_202/JWST/Zhenkai --out "$PWD/results/number_density_479_depth_pilot_$(date +%Y%m%d_%H%M%S)"
+```
+
+Review notebook_sources.json and depth_pilot.json before adopting a measurement model. Keep NPZ residuals and control arrays on server for later calibration. No science count yet.
