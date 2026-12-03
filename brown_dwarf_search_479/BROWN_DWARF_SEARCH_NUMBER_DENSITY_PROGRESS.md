@@ -46,3 +46,23 @@ mkdir -p "$RUN"
 ```
 
 Next gate: inspect inventory and original selection script/notebook, reproduce full-catalog exact 479 IDs and stages, compare corrected photometry, then calibrate footprint/depth and targeted injection, and integrate finite domain using preserved population model. Do not treat header inventory as WCS or calibration validation. Record output paths, commits, tests and scientific status here. No changes to the Ali branch or manuscript.
+
+
+## Update: 2026-12-03, Vertecs preflight received
+
+User executed bootstrap on Vertecs successfully. Confirmed 62 GiB physical RAM, 29 TiB free, required Python modules installed and every required survey filename located. Actual FITS parent has 3,280,023 rows, 285 columns, HDU 1, nJy flux columns and all new_e_* columns. Two 479-row roster filenames and prior freeze/injection manifests are located; their contents and IDs are not yet checked. Original extraction notebook and frozen selection script were not found by filename in the first inventory. Synthetic boundary self-test passed on Vertecs.
+
+All eight mosaics have dimensions 109890 x 115593. The three bluer SCI/ERR header reference pixels differ dramatically from F444W SCI despite equal dimensions; F444W ERR and WHT have a third header definition. Need sparse real-source aperture comparison to establish pixel-index correspondence; do not reproject based only on headers or infer actual misregistration. F444W ERR lacks BUNIT and PIXAR_SR. Its 50,810,061,960-byte size equals the expected float32 payload plus one 2880-byte header block; missing 1080 bytes appears consistent with FITS padding only, pending BITPIX/data-offset and last-pixel check. No raw files altered.
+
+Added catalog_audit.py (commit 98b263ed8c25bae5987f59a38aa87b703c5d4f4e). It scans the whole parent catalog in chunks, compares multiple predeclared quality hypotheses to both rosters by exact ID, audits flux/magnitude and corrected/raw error ratios, searches for original scripts/notebooks, checks FITS payload lengths and sparse aperture/header registration and PSF hashes. These are diagnostics, not selection adoption; no matching-count rule is chosen automatically. Real FITS execution of this new script remains pending.
+
+Resume from project root:
+```bash
+BD=/mnt/bahareh/projects/Brown_Dwarf_Search
+REF="$BD/number_density_reference_479"
+PY=/mnt/bahareh/miniforge3/envs/phd/bin/python
+git -C "$REF" pull --ff-only
+"$PY" "$REF/brown_dwarf_search_479/catalog_audit.py" --project "$BD" --zk /mnt/E_202/JWST/Zhenkai --out "$BD/results/number_density_479_catalog_audit_$(date +%Y%m%d_%H%M%S)/catalog_audit.json"
+```
+
+Next gate: inspect actual ID differences, original selection provenance, corrected uncertainties and sparse WCS diagnostics. No science count yet.
