@@ -48,12 +48,48 @@ def synth(w,fl,wf,tr):
     F=np.interp(grid,w,fl)
     return TRAP(F*R*grid,grid)/(C*TRAP(R/grid,grid))*1e23 # surface Jy
 
+def spectrum_key(path,root):
+    # Actual release filenames include a prefix spectra_logkzz_<value>_
+    # for DEQ. Gravity in filenames is rounded in m/s^2, whereas the
+    # photometry table uses exact 0.25-dex nodes in cgs.
+    pattern=r'spectra_(?:logkzz_([+-]?\d+(?:\.\d+)?)_)?teff_(\d+(?:\.\d+)?)_grav_(\d+(?:\.\d+)?)_mh_([+-]?\d+(?:\.\d+)?)_co_(\d+(?:\.\d+)?)(?:_R\d+)?'
+    m=re.fullmatch(pattern,path.stem,re.I)
+    if m is None:return None
+    k,T,grav,mh,co=m.groups();T,grav,mh,co=map(float,(T,grav,mh,co))
+    if grav<=0:raise ValueError('nonpositive gravity')
+    g=float(np.log10(grav*100));node=round(g*4)/4
+    if abs(g-node)>.035 or not 2<=node<=5.5:raise ValueError('gravity filename outside release grid')
+    chem='deq' if k is not None else 'eq'
+    kz=float(k) if k is not None else None
+    if kz is not None and kz not in (2.,4.,7.,8.,9.):raise ValueError('unexpected logKzz')
+    rel=str(path.relative_to(root)).lower()
+    if chem=='eq' and ('_deq/' in rel or 'diseq' in rel):raise ValueError('chemistry mismatch')
+    return (chem,mh,T,node,kz),co,g
+
+def selftest():
+    root=Path('/test')
+    examples=[
+        ('spectra_logkzz_4_teff_250_grav_178_mh_+0.5_co_1.0_R30000.nc',('deq',.5,250.,4.25,4.)),
+        ('spectra_logkzz_7_teff_250_grav_1.7_mh_+0.5_co_1.0_R30000.nc',('deq',.5,250.,2.25,7.)),
+        ('spectra_teff_1000_grav_100_mh_-1.0_co_1.0_R30000.nc',('eq',-1.,1000.,4.,None))]
+    for name,key in examples:
+        assert spectrum_key(root/name,root)[0]==key
+    w=np.linspace(1e-4,5e-4,5001);wf=np.linspace(1.5e-4,4.5e-4,101)
+    tr=np.sin(np.linspace(0,np.pi,len(wf)))**2
+    fnu=1e-23
+    assert abs(synth(w,fnu*C/w**2,wf,tr)-1)<1e-5
+    print('PASS actual filename examples, rounded gravity and flat Fnu integration',flush=True)
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--flame',type=Path,required=True)
-    p.add_argument('--out',type=Path,required=True)
-    p.add_argument('--filter-cache',type=Path,required=True)
-    a=p.parse_args();a.out.mkdir(parents=True,exist_ok=False)
+    p.add_argument('--self-test',action='store_true')
+    p.add_argument('--flame',type=Path)
+    p.add_argument('--out',type=Path)
+    p.add_argument('--filter-cache',type=Path)
+    a=p.parse_args()
+    if a.self_test:selftest();return
+    if not all((a.flame,a.out,a.filter_cache)):p.error('--flame --out --filter-cache required')
+    a.out.mkdir(parents=True,exist_ok=False)
     a.filter_cache.mkdir(parents=True,exist_ok=True)
     report={'status':'INDEPENDENT_SPECTRAL_CALIBRATION','filters':{},'samples':[],'errors':[],'matched_spectra':0}
     try:
@@ -64,46 +100,42 @@ def main():
         report['errors'].append({'stage':'filters','error':repr(e)})
         (a.out/'cold_photometry_calibration.json').write_text(json.dumps(report,indent=2))
         raise
-    # The official notebook gives equilibrium filename
-    # spectra_teff_1000_grav_100_mh_+0.0_co_1.0.nc, gravity in m/s2.
-    # Disequilibrium files may have extra tokens: require an explicit Kzz.
-    pattern=re.compile(r'spectra_teff_([0-9.]+)_grav_([0-9.]+)_mh_([+-]?[0-9.]+)_co_([0-9.]+)',re.I)
-    catalog={}
-    unmatched=[]
+    engines=xr.backends.list_engines()
+    report['xarray_engines']=sorted(engines)
+    engine=next((x for x in ('h5netcdf','netcdf4') if x in engines),None)
+    if engine is None:
+        report['errors'].append({'stage':'backend','error':'No HDF5/NetCDF4 reader available'})
+        (a.out/'cold_photometry_calibration.json').write_text(json.dumps(report,indent=2))
+        raise RuntimeError('Install h5netcdf+h5py or netCDF4 in isolated dependency directory')
+    catalog={};unmatched=[];counts={}
     for f in a.flame.rglob('spectra*.nc'):
-        m=pattern.search(f.stem)
-        if not m:
-            if len(unmatched)<30:unmatched.append(str(f))
+        try:parsed=spectrum_key(f,a.flame)
+        except ValueError as e:
+            if len(unmatched)<30:unmatched.append({'path':str(f),'error':str(e)})
             continue
-        try:T,grav,mh,co=map(float,m.groups());g=np.log10(grav*100)
-        except ValueError:
-            if len(unmatched)<30:unmatched.append(str(f))
+        if parsed is None:
+            if len(unmatched)<30:unmatched.append({'path':str(f),'error':'filename pattern'})
             continue
+        key,co,g=parsed
+        chem,mh,T,node,kzz=key
         if co!=1 or mh not in (0.,-.5,-1.):continue
-        kz=re.search(r'(?:log_?kzz|kzz)_?([+-]?[0-9.]+)',f.stem,re.I)
-        # Avoid inferring ambiguous chemical identity; eq if no Kzz
-        # and no disequilibrium indicator in its relative path.
-        rel=str(f.relative_to(a.flame)).lower()
-        if kz:
-            z=float(kz.group(1))
-            if z>9:z=np.log10(z)
-            chem='deq'
-        elif 'deq' in rel or 'diseq' in rel:continue
-        else:chem='eq';z=None
-        key=(chem,mh,T,round(g,2),z)
         catalog.setdefault(key,[]).append(f)
+        label=f'{chem}_mh{mh:+.1f}';counts.setdefault(label,set()).add(T)
     report['unmatched_filename_examples']=unmatched
     report['matched_spectra']=len(catalog)
+    report['available_Teff_by_family']={k:sorted(v) for k,v in counts.items()}
     report['example_matched_paths']=[str(v[0]) for v in list(catalog.values())[:20]]
+    report['engine']=engine
     with zipfile.ZipFile(a.flame/'photometry_tables.zip') as z:
         for chem in ('eq','deq'):
             for mh in (0.,-.5,-1.):
                 base=f'flame_skimmer_publication/{chem}/JWST/mh{mh:+.1f}_co1.0'
                 f=pd.read_csv(io.BytesIO(z.read(base+'_flux.txt')),sep='\t')
                 m=pd.read_csv(io.BytesIO(z.read(base+'_mag.txt')),sep='\t')
-                for T,g in TARGETS:
+                targets=list(TARGETS)+[(50,3.),(75,3.),(125,3.25),(175,3.5),(225,3.75),(250,4.25)]
+                for T,g in targets:
                     # Try exact grid targets only, no nearest-neighbor substitution.
-                    zs=[None] if chem=='eq' else [4.,7.]
+                    zs=[None] if chem=='eq' else [4.,7.,9.]
                     for kzz in zs:
                         key=(chem,mh,float(T),g,kzz)
                         paths=catalog.get(key,[])
@@ -115,7 +147,7 @@ def main():
                             report['errors'].append({'key':key,'error':'nonunique photometry row'});continue
                         fr=f[sel].iloc[0];mr=m[sm].iloc[0];path=sorted(paths)[0]
                         try:
-                            with xr.open_dataset(path) as ds:
+                            with xr.open_dataset(path,engine=engine) as ds:
                                 wave=np.asarray(ds['wavelength'].values,float).squeeze()
                                 fl=np.asarray(ds['flux_emission'].values,float).squeeze()
                                 units={'wave':str(ds['wavelength'].attrs),'flux':str(ds['flux_emission'].attrs)}
@@ -137,7 +169,13 @@ def main():
     for b in BANDS:
         vals=[r['bands'][b]['raw_mJy_to_synthetic_ratio'] for r in report['samples']]
         report['summary'][b]={'n':len(vals),'ratio_min_median_max':np.percentile(vals,[0,50,100]).tolist() if vals else None}
+    report['coverage_by_family']={}
+    for chem in ('eq','deq'):
+        for mh in (0.,-.5,-1.):
+            rows=[r for r in report['samples'] if r['key'][0]==chem and r['key'][1]==mh]
+            report['coverage_by_family'][f'{chem}_mh{mh:+.1f}']={'n':len(rows),'cold_n':sum(r['key'][2]<300 for r in rows),'temperatures':sorted(set(r['key'][2] for r in rows))}
     report['note']='No AB conversion adopted automatically. Check ratios by Teff, gravity, chemistry, metallicity and filter, including filter version and spectral sampling. Flux table unit text conflicts with the inferred Vega-like mJy zero points. A ratio near one tests both flux unit and radius scaling.'
     (a.out/'cold_photometry_calibration.json').write_text(json.dumps(report,indent=2,allow_nan=False))
     print('DONE',a.out,'samples',len(report['samples']),'errors',len(report['errors']),flush=True)
+    if not report['samples']:raise RuntimeError('No successful spectral comparisons; inspect report')
 if __name__=='__main__':main()
