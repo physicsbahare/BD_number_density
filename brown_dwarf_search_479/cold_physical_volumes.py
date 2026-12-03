@@ -65,7 +65,7 @@ def volume_weights(d25,lookup,upper,lower):
         dv=lookup(d1)-lookup(d0);dl=lookup(d1,True)-lookup(d0,True)
         mom=(25-5*np.log10(d25))[:,None]*dv+5/np.log(10)*dl
         W[:,i]+=(hi*dv-mom)/(hi-lo);W[:,i+1]+=(mom-lo*dv)/(hi-lo)
-    if np.min(W)<-1e-8*max(1.,W.max()):raise ValueError('negative volume weight')
+    if W.size and np.min(W)<-1e-8*max(1.,W.max()):raise ValueError('negative volume weight')
     return np.maximum(W,0.)
 
 def check_volume_basis():
@@ -160,10 +160,9 @@ def main():
                     missing=bsum(binid[~ok],w[~ok]);T=T[ok];g=g[ok];R=R[ok];w=w[ok];binid=binid[ok]
                     F=np.exp(logF[ok])*R[:,None]**2
                     Flin=linear(np.column_stack([T,g]))*R[:,None]**2
-                    if not len(F):raise ValueError('no cold atmospheric support')
                     d25=10*np.sqrt(F[:,3]/F25);d27=d25*10**.4;d275=d25*10**.5
                     dl=10*np.sqrt(Flin[:,3]/F27)
-                    lookup=vol_functions(max(d275.max(),dl.max()))
+                    lookup=vol_functions(max(np.max(d275,initial=1.),np.max(dl,initial=1.)))
                     vol=lookup(d27);vp=lookup(d275);vbright=lookup(d25*10**(.2*(12-25)));v20=lookup(d25*.1)
                     # Noiseless counterpart of original measured selection:
                     # true blue SNR>=2; F444W >5sigma and m<27; measured-colour
@@ -174,7 +173,7 @@ def main():
                     Vj=lookup(dj)*color[:,None]
                     by=lambda x:np.stack([bsum(binid,w*x[:,c]) for c in range(3)],axis=1)
                     parent=by(vol);parent275=by(vp);bright=by(vbright);bright20=by(v20);ideal=by(Vj)
-                    rec={'density_pc3':bsum(binid,w).tolist(),'missing_atmosphere_density_pc3':missing.tolist(),'missing_track_probability':s['fine']['unsupported_probability'],'parent_m27_by_bin_component':parent.tolist(),'parent_m27p5_by_bin_component':parent275.tolist(),'bright_m12_allpass_bound_by_bin_component':bright.tolist(),'bright_m20_allpass_bound_by_bin_component':bright20.tolist(),'noiseless_median_depth_selected_by_bin_component':ideal.tolist(),'parent_linear_flux_interpolation_by_bin_component':by(lookup(dl)).tolist(),'parent_total':float(parent.sum()),'noiseless_selected_total':float(ideal.sum()),'parent_m27p5_total':float(parent275.sum())}
+                    rec={'atmosphere_support_status':('EMPTY_COLD_POPULATION' if not len(F) and not np.any(missing>0) else 'NO_SUPPORTED_ATMOSPHERE' if not len(F) else 'PARTIAL' if np.any(missing>0) else 'COMPLETE'),'density_pc3':bsum(binid,w).tolist(),'missing_atmosphere_density_pc3':missing.tolist(),'missing_track_probability':s['fine']['unsupported_probability'],'parent_m27_by_bin_component':parent.tolist(),'parent_m27p5_by_bin_component':parent275.tolist(),'bright_m12_allpass_bound_by_bin_component':bright.tolist(),'bright_m20_allpass_bound_by_bin_component':bright20.tolist(),'noiseless_median_depth_selected_by_bin_component':ideal.tolist(),'parent_linear_flux_interpolation_by_bin_component':by(lookup(dl)).tolist(),'parent_total':float(parent.sum()),'noiseless_selected_total':float(ideal.sum()),'parent_m27p5_total':float(parent275.sum())}
                     # Two finite-domain weights: bright-inclusive idealized
                     # response m12–27, and validated brightness range m20–27.
                     # Third domain adds the true-magnitude tail to 27.5.
