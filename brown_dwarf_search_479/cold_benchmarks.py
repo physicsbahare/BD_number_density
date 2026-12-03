@@ -89,16 +89,23 @@ def metrics(F,r,lookup=None):
 
 def retrieve_wise(a):
     """Fetch exact published PRISM table via VizieR, with unit/row validation."""
-    from astropy.table import Table
     import astropy.units as u
     from urllib.parse import urlencode
-    params=urlencode({'-source':'J/AJ/167/5/fig3','-out':'Wave,Flux,e_Flux','-out.max':'unlimited'})
     attempts=[]
     def parse_xml(p):
-        t=Table.read(p,format='votable')
-        if len(t)!=953 or not {'Wave','Flux','e_Flux'}<=set(t.colnames):
-            raise ValueError('unexpected VizieR PRISM schema/row count')
-        cols=[]
+        # VOTable FIELD IDs need not equal the catalogue column names.
+        # Inspect all tables and explicitly preserve the published names.
+        from astropy.io.votable import parse
+        doc=parse(str(p))
+        schemas=[];matches=[]
+        for node in doc.iter_tables():
+            t=node.to_table(use_names_over_ids=True)
+            schemas.append({'id':node.ID,'name':node.name,'rows':len(t),'columns':t.colnames,'units':[str(t[k].unit) for k in t.colnames]})
+            if len(t)==953 and {'Wave','Flux','e_Flux'}<=set(t.colnames):
+                matches.append(t)
+        if len(matches)!=1:
+            raise ValueError('expected exactly one 953-row PRISM table: '+json.dumps(schemas,default=str))
+        t=matches[0];cols=[]
         for k,unit in [('Wave',u.um),('Flux',u.Jy),('e_Flux',u.Jy)]:
             c=t[k]
             if c.unit is None:raise ValueError('missing unit '+k)
@@ -121,14 +128,28 @@ def retrieve_wise(a):
         p=a.wise_file
         rows=check(parse_xml(p) if p.suffix.lower() in ('.xml','.vot','.votable') else parse_fixed(p))
         return rows,p,'user-provided published PRISM table',attempts
-    for host in ('vizier.cfa.harvard.edu','vizier.cds.unistra.fr','vizier.u-strasbg.fr'):
+    # Try the previously downloaded Harvard response first, with corrected
+    # FIELD name handling. New queries get distinct cache names.
+    cached=a.cache/'wise0855_fig3_vizier.cfa.harvard.edu.xml'
+    if cached.is_file():
+        try:return check(parse_xml(cached)),cached,'cached Harvard VizieR PRISM response',attempts
+        except Exception as e:attempts.append({'path':str(cached),'error':repr(e)})
+    params=urlencode({'-source':'J/AJ/167/5/fig3','-out.all':'1','-out.max':'10000'})
+    for host in ('vizier.cfa.harvard.edu','vizier.unistra.fr','vizier.cds.unistra.fr'):
         url='https://'+host+'/viz-bin/asu-xml?'+params
-        p=a.cache/('wise0855_fig3_'+host+'.xml')
+        p=a.cache/('wise0855_fig3_all_'+host+'.xml')
         try:
             download(url,p,4*1024*1024)
             return check(parse_xml(p)),p,url,attempts
         except Exception as e:
             attempts.append({'url':url,'error':repr(e)})
+    # Independent table-access protocol, not another fixed-width mirror.
+    tap='https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync?'+urlencode({'REQUEST':'doQuery','LANG':'ADQL','FORMAT':'votable','MAXREC':'10000','QUERY':'SELECT * FROM "J/AJ/167/5/fig3"'})
+    p=a.cache/'wise0855_fig3_tap.xml'
+    try:
+        download(tap,p,4*1024*1024)
+        return check(parse_xml(p)),p,tap,attempts
+    except Exception as e:attempts.append({'url':tap,'error':repr(e)})
     for url in (CDS,'https://cdsarc.cds.unistra.fr/ftp/cats/J/AJ/167/5/fig3.dat','https://cdsarc.u-strasbg.fr/ftp/J/AJ/167/5/fig3.dat'):
         p=a.cache/'wise0855_fig3.dat'
         try:
