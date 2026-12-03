@@ -87,23 +87,62 @@ def metrics(F,r,lookup=None):
     parent=v(np.array([d27]))[0];selected=p@W
     return {'flux_10pc_njy':F.tolist(),'absolute_AB':mag.tolist(),'colors_115_277_444':[float(mag[0]-mag[2]),float(mag[2]-mag[3]),float(mag[0]-mag[3])],'reach_m27_pc':float(d27),'reach_F115W_2sigma_pc':float(10*np.sqrt(F[0]/(2*18.771))),'parent_effective_volume_pc3_by_component':parent.tolist(),'selected_effective_volume_pc3_by_component':selected.tolist(),'selected_volume_fraction':float(selected.sum()/parent.sum()),'zero_blue_effective_volume_pc3':float((zero@W).sum()),'bright_m20_allpass_volume_pc3':float(v(np.array([d25*.1])).sum()),'response_domain':'true m20–27; no saturation, no extrapolation'}
 
+def retrieve_wise(a):
+    """Fetch exact published PRISM table via VizieR, with unit/row validation."""
+    from astropy.table import Table
+    import astropy.units as u
+    from urllib.parse import urlencode
+    params=urlencode({'-source':'J/AJ/167/5/fig3','-out':'Wave,Flux,e_Flux','-out.max':'unlimited'})
+    attempts=[]
+    def parse_xml(p):
+        t=Table.read(p,format='votable')
+        if len(t)!=953 or not {'Wave','Flux','e_Flux'}<=set(t.colnames):
+            raise ValueError('unexpected VizieR PRISM schema/row count')
+        cols=[]
+        for k,unit in [('Wave',u.um),('Flux',u.Jy),('e_Flux',u.Jy)]:
+            c=t[k]
+            if c.unit is None:raise ValueError('missing unit '+k)
+            v=np.ma.asarray(c,dtype=float).filled(np.nan)
+            cols.append((v*c.unit).to_value(unit))
+        return np.column_stack(cols)
+    def parse_fixed(p):
+        def number(s):
+            try:return float(s.strip())
+            except ValueError:return np.nan
+        return np.array([[number(line[:9]),number(line[10:22]),number(line[23:34])] for line in p.read_text().splitlines() if line.strip()])
+    def check(rows):
+        if rows.shape!=(953,3) or not np.isfinite(rows[:,0]).all() or len(np.unique(rows[:,0]))!=953:
+            raise ValueError('unexpected CDS schema/row count/wavelengths')
+        if not (.5<rows[:,0].min()<1.5 and 4.8<rows[:,0].max()<6.):
+            raise ValueError('unexpected wavelength range')
+        if not np.any(np.isfinite(rows[:,1])):raise ValueError('no observed flux')
+        return rows
+    if a.wise_file is not None:
+        p=a.wise_file
+        rows=check(parse_xml(p) if p.suffix.lower() in ('.xml','.vot','.votable') else parse_fixed(p))
+        return rows,p,'user-provided published PRISM table',attempts
+    for host in ('vizier.cfa.harvard.edu','vizier.cds.unistra.fr','vizier.u-strasbg.fr'):
+        url='https://'+host+'/viz-bin/asu-xml?'+params
+        p=a.cache/('wise0855_fig3_'+host+'.xml')
+        try:
+            download(url,p,4*1024*1024)
+            return check(parse_xml(p)),p,url,attempts
+        except Exception as e:
+            attempts.append({'url':url,'error':repr(e)})
+    for url in (CDS,'https://cdsarc.cds.unistra.fr/ftp/cats/J/AJ/167/5/fig3.dat','https://cdsarc.u-strasbg.fr/ftp/J/AJ/167/5/fig3.dat'):
+        p=a.cache/'wise0855_fig3.dat'
+        try:
+            download(url,p,1024*1024)
+            return check(parse_fixed(p)),p,url,attempts
+        except Exception as e:attempts.append({'url':url,'error':repr(e)})
+    raise RuntimeError('All published PRISM retrieval routes failed: '+json.dumps(attempts))
+
 def observed(a,filters,r):
-    source=CDS
-    try:path=download(source,a.cache/'wise0855_fig3.dat',1024*1024)
-    except (OSError,ValueError):
-        source='https://cdsarc.u-strasbg.fr/ftp/J/AJ/167/5/fig3.dat'
-        path=download(source,a.cache/'wise0855_fig3.dat',1024*1024)
-    # Exact CDS fixed-width format: Wave 1–9 um, Flux 11–22 Jy,
-    # e_Flux 24–34 Jy. Blank values retained as NaN.
-    def number(s):
-        try:return float(s.strip())
-        except ValueError:return np.nan
-    rows=np.array([[number(line[:9]),number(line[10:22]),number(line[23:34])] for line in path.read_text().splitlines() if line.strip()])
-    if rows.shape!=(953,3) or not np.isfinite(rows[:,0]).all():raise ValueError('unexpected CDS schema/row count')
+    rows,path,source,attempts=retrieve_wise(a)
     rows=rows[np.argsort(rows[:,0])];w=rows[:,0]*1e-4
     if np.any(np.diff(w)<=0):raise ValueError('nonunique wavelengths')
     F=rows[:,1];E=rows[:,2];valid=np.isfinite(F)&np.isfinite(E)&(E>=0)
-    result={'source':source,'sha256':sha(path),'n':len(w),'distance_pc':DIST,'distance_error_pc':DIST_ERR,'bands':{},'notes':'Independent-sample error only; spectral covariance, calibration and variability not included. Band integration excludes missing sample intervals. No negative flux clipping; no bandpass extrapolation.'}
+    result={'source':source,'retrieval_attempts':attempts,'sha256':sha(path),'n':len(w),'distance_pc':DIST,'distance_error_pc':DIST_ERR,'bands':{},'notes':'Independent-sample error only; spectral covariance, calibration and variability not included. Band integration excludes missing sample intervals. No negative flux clipping; no bandpass extrapolation.'}
     obs=[];errors=[]
     for b in BANDS:
         weights,cov=band_weights(w,valid,*filters[b])
@@ -255,12 +294,16 @@ def main():
     p.add_argument('--self-test',action='store_true')
     for k in ['flame','calibration','filter-cache','response','models','cache','cloud-cache','out']:p.add_argument('--'+k,type=Path)
     p.add_argument('--download-clouds',action='store_true')
+    p.add_argument('--wise-only',action='store_true',help='Run only observed and Flame color comparison; preserve other run outputs')
+    p.add_argument('--wise-file',type=Path,help='Optional locally downloaded exact CDS PRISM fixed-width or VOTable file')
     a=p.parse_args()
     if a.self_test:selftest();return
-    if not all(getattr(a,k) for k in ['flame','calibration','filter_cache','response','models','cache','cloud_cache','out']):p.error('all path arguments required except for --self-test')
+    required=['flame','calibration','filter_cache','response','cache','out']+([] if a.wise_only else ['models','cloud_cache'])
+    if not all(getattr(a,k) for k in required):p.error('missing required path arguments')
     selftest()
     a.out.mkdir(parents=True,exist_ok=False)
-    a.cache.mkdir(parents=True,exist_ok=True);a.cloud_cache.mkdir(parents=True,exist_ok=True)
+    a.cache.mkdir(parents=True,exist_ok=True)
+    if a.cloud_cache is not None:a.cloud_cache.mkdir(parents=True,exist_ok=True)
     val=validate_calibration(a.calibration)
     if sha(a.response)!='a115abb6b348ebde95f1dafa602320bbe5e28dfcb6fa32bfefa8a7cd85c9ded9':raise ValueError('response library hash differs from verified cold run')
     with np.load(a.response,allow_pickle=False) as z:r={k:z[k] for k in z.files}
@@ -287,6 +330,9 @@ def main():
             out.append({'Teff':float(q.Teff),'logg':float(q['log(g)']),'mh':float(q.mh),'chem':q.chem,'logkzz':float(q['log(kzz)']) if q.chem=='deq' else None,**compare_obs(F,obs,E)})
         result['WISE0855_Flame_color_comparison']=sorted(out,key=lambda x:x['blue_color_rms_mag'])
     (a.out/'cold_benchmarks.json').write_text(json.dumps(result,indent=2,allow_nan=False))
+    if a.wise_only:
+        print('WISE ONLY DONE',a.out,'errors',result['errors'],flush=True)
+        return
     for key,fun in [('Elf_overlap',lambda:elf_compare(a,fs,r)),('water_clouds',lambda:lacy_models(a,filters,r,obs,E))]:
         try:result[key]=fun();print(key,'COMPLETE',flush=True)
         except Exception as e:result['errors'][key]=repr(e);print(key,'FAILED',repr(e),flush=True)
