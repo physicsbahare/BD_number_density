@@ -95,6 +95,9 @@ def main():
         md5=file_hash(f,'md5');files[f.name]={'path':str(f),'md5':md5,'official_md5':expected[f.name],'sha256':file_hash(f),'bytes':f.stat().st_size}
         if md5!=expected[f.name]:raise ValueError('local release does not match published archive MD5: '+str(f))
     report={'status':'DENSITY_SYNTHESIS_AND_RAW_PHOTOMETRY_AUDIT','archives':files,'families':{},'note':'No AB flux, selection-matched count or physical metallicity prior adopted. Each chemistry/metallicity normalized independently for sensitivity, not added together.'}
+    nb=a.flame/'Using Flame Skimmer.ipynb'
+    notebook=json.loads(nb.read_text())
+    report['official_notebook']={'sha256':file_hash(nb),'cells':[{'index':i,'source':''.join(c.get('source',[]))} for i,c in enumerate(notebook['cells']) if i>=20 or i in (3,4,5,6,7,8,9,10)]}
     # All six families with identical IMF and age scenarios. Each is a separate
     # sensitivity, not a separate additive population.
     with zipfile.ZipFile(ez) as e,zipfile.ZipFile(pz) as z:
@@ -105,9 +108,12 @@ def main():
                 family={}
                 try:
                     family['tracks']=evo(e,ez,chem,mh,d)
-                    family['photometry']=photo(z,chem,mh,d)
                 except Exception as exc:
                     family['prepare_error']=repr(exc);report['families'][key]=family;continue
+                try:
+                    family['photometry']=photo(z,chem,mh,d)
+                except Exception as exc:
+                    family['photometry_error']=repr(exc)
                 cmd=[sys.executable,str(Path(cp.__file__).resolve()),'--tracks',str(d/'tracks.csv'),'--provenance',str(d/'provenance.json'),'--out',str(d/'density'),'--nodes',str(a.nodes)]
                 with (d/'density_run.log').open('x') as log:
                     run=subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,check=False)
