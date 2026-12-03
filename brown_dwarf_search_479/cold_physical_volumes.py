@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from scipy.interpolate import RegularGridInterpolator
 from numpy.polynomial.legendre import leggauss
-from scipy.integrate import cumulative_trapezoid
+from scipy.integrate import cumulative_trapezoid, quad_vec
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from src.cosmosweb_counts import galactic_lb,disk_rho,halo_rho,local_component_densities
 
@@ -68,6 +68,24 @@ def volume_weights(d25,lookup,upper,lower):
     if np.min(W)<-1e-8*max(1.,W.max()):raise ValueError('negative volume weight')
     return np.maximum(W,0.)
 
+def check_volume_basis():
+    # Independent direct distance quadrature versus cumulative-moment basis.
+    l,b=galactic_lb();a,t,h=local_component_densities(1.)
+    def den(d):
+        return np.array([disk_rho(d,l,b,a,2600.,187.),disk_rho(d,l,b,t,3600.,900.),halo_rho(d,l,b,h)])
+    r=np.array([.001,1.,100.,500.]);v=vol_functions(1500.)
+    P=np.random.default_rng(479).uniform(0,1,len(GRID))
+    for lower,upper in [(12,27),(20,27),(12,27.5)]:
+        actual=np.einsum('nmc,m->nc',volume_weights(r,v,upper,lower),P)
+        exact=[]
+        for d25 in r:
+            knots=d25*10**(.2*(GRID[(GRID>lower)&(GRID<upper)]-25))
+            f=lambda d:den(d)*d*d*AREA*(np.pi/180)**2*np.interp(25+5*np.log10(d/d25),GRID,P)
+            ans,_=quad_vec(f,d25*10**(.2*(lower-25)),d25*10**(.2*(upper-25)),points=knots,epsabs=1e-30,epsrel=1e-9)
+            exact.append(ans)
+        if not np.allclose(actual,exact,rtol=2e-5,atol=1e-25):raise ValueError('cumulative moment basis fails independent quadrature')
+    print('PASS independent cumulative-volume and response-weight quadrature',flush=True)
+
 def read_grid(pz,chem,mh,kzz):
     member=f'flame_skimmer_publication/{chem}/JWST/mh{mh}_co1.0_flux.txt'
     raw=pz.read(member);d=pd.read_csv(io.BytesIO(raw),sep='\t')
@@ -107,6 +125,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for k in ['flame','density','calibration','out']:p.add_argument('--'+k,type=Path,required=True)
     a=p.parse_args();a.out.mkdir(parents=True,exist_ok=False)
+    check_volume_basis()
     cal=validate_calibration(a.calibration)
     old=json.loads((a.density/'cold_flame_results.json').read_text())
     archive=a.flame/'photometry_tables.zip'
