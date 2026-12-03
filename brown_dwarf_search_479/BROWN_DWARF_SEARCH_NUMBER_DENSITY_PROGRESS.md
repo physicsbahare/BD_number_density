@@ -98,3 +98,23 @@ User supplied all 68 notebook cells via notebook_sources.json, original notebook
 - Existing pilot is executing on Vertecs, not here. User observed PID 265665 in D state, read_bytes increased 477938180096 -> 478871822336 in 5 seconds, evidence of active I/O (~187 MB/s); no final depth output received. Random sparse pixel reads cause substantial disk amplification. Do not restart running job solely for this notebook finding. Future footprint/depth passes should use row-contiguous chunk scans with progress/checkpoints and cache compact outputs; pilot noise/area estimates not final, including its provisional annular subtraction and variance weighting. No new population prediction yet.
 
 Next: check sep_pjw, dust_extinction, skimage availability, locate original EE and segmentation files, inspect completed depth_pilot.json and retained NPZ before writing native cutout calibration. Reproduce native aperture photometry on independent real sources, including extinction and correction factors, and implement targeted detection/quality recovery with random-association controls. No full-field SEP rerun.
+
+
+## Update: 2026-12-03, sequential I/O pilot replacement
+
+Vertecs dependency check: sep_pjw and dust_extinction unavailable in phd environment; stock sep and skimage available. Two Encircled_Energy_LW_ETCv2.txt copies located (Zhenkai root and F444W_catalog_update); segmentation FITS not located by filename search. Do not assume stock SEP exactly reproduces the modified fork or omit extinction corrections; these remain native recovery prerequisites.
+
+User requested stopping slow pilot. PID 265665 had continued I/O in D state; prior read_bytes ~479 GB before completing the sparse phase. Asked user to interrupt with Ctrl-C/SIGINT and confirm process exit; actual exit not yet verified. Old run and data preserved.
+
+New depth_pilot_fast.py commit 93c8531cae2253a6a6f315aed1770f1a004c6160 preserves original 80,000 uniform random centers, catalog control generation/seed and final random choice of up to 2400 isolated common-coverage centers, including rejection of unsupported stamps. Precomputes compact per-map stamp measurements for eligible centers, so each of nine maps is read once in sequential 1024-row strips with 24-row halos instead of repeated random page faults. Approximately 0.47 GB raw buffer per strip; no complete image in memory. One map at a time; ~9*50.8 GB plus strip overlap still requires substantial sequential I/O, speedup not yet measured. Progress per ~10% of rows. Completed maps cached atomically with input metadata and sample hashes; same output directory resumes completed maps (interrupted map restarts). Uses original pilot estimators, not final native extraction, area mask, or calibrated noise. No scientific thresholds relaxed. A small synthetic FITS test commit 8e89db382a2d59e130adeed298bc35b8a025ca95 checks exact center values, halo crossings, SCI zeros, ERR/WHT positivity, NaN rejection and cache replay. Local container lacks astropy and photutils, so actual test and real run must execute on Vertecs. Do not claim speed or accuracy validation until returned outputs. New run must be separate from old output and launched only after old PID exits.
+
+Resume from project root:
+```bash
+git -C number_density_reference_479 pull --ff-only
+PY=/mnt/bahareh/miniforge3/envs/phd/bin/python
+CODE="$PWD/number_density_reference_479/brown_dwarf_search_479"
+RUN="$PWD/results/number_density_479_depth_fast_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$RUN"
+"$PY" "$CODE/test_depth_pilot_fast.py" && nohup "$PY" -u "$CODE/depth_pilot_fast.py" --project "$PWD" --zk /mnt/E_202/JWST/Zhenkai --out "$RUN" > "$RUN/run.log" 2>&1 < /dev/null &
+```
+Use same RUN path to resume. Do not run concurrent instances into same output directory. No completed science count.
