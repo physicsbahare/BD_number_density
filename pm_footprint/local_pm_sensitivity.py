@@ -367,6 +367,27 @@ def main():
     programs=plan.groupby(["program","band"]).agg(exposures=("filename","size"),
         first_mjd=("t0","min"),last_mjd=("t1","max")).reset_index()
     programs.to_csv(out/"program_inventory.csv",index=False)
+    # Referee-facing geometric coverage by SECOND program/filter, not
+    # summed across overlapping programs. Actual dates are in the plan.
+    from astropy.time import Time
+    cx0,cy0=lambert(cand.ra_deg.to_numpy(),cand.dec_deg.to_numpy())
+    second={}
+    for i,j in pairs:
+        b=rows[j]
+        key=(b["program"],b["band"])
+        second.setdefault(key,[]).append((i,j))
+    program_cover=[]
+    for (program,band), pp in sorted(second.items()):
+        geom=unary_union([rows[i]["geom"].intersection(rows[j]["geom"]) for i,j in pp])
+        members=contains_xy(geom,cx0,cy0)
+        ss=[rows[j] for j in sorted({j for i,j in pp})]
+        tmin=min(r["t0"] for r in ss); tmax=max(r["t1"] for r in ss)
+        program_cover.append({"second_program":program,"second_filter":band,
+            "first_date_utc":Time(tmin,format="mjd").isot,
+            "last_date_utc":Time(tmax,format="mjd").isot,
+            "area_deg2":geom.area*DEG2_PER_SR,"geometric_candidates":int(members.sum()),
+            "candidate_ids":";".join(str(v) for v in cand.candidate_id[members])})
+    pd.DataFrame(program_cover).to_csv(out/"program_geometric_coverage.csv",index=False)
     say("Product plan: "+str(len(plan))+" "+a.product_mode+" files; local "+str(int(plan.local.sum())))
     say("Eligible product-pair geometric area: %.6f deg2 (all-red archive mask %.6f deg2)"%(planned_area,mask.area*DEG2_PER_SR))
     say(programs.to_string(index=False))
