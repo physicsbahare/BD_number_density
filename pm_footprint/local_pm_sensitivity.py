@@ -2,7 +2,7 @@
 
 This is a pilot sensitivity model, NOT measured motions or injection-calibrated
 completeness. Uses frozen PUBLIC MAST metadata and the local v13 WHT map.
-Download only relevant detector-level CAL files, one at a time; cache samples.
+Download only relevant observation-level i2d or detector CAL files, one at a time; cache samples.
 Run from repo root. See --help. No changes to input data.
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ import pandas as pd
 from astropy.io import fits
 from astropy.wcs import WCS
 from shapely import contains_xy, STRtree
+from shapely.ops import unary_union
 from .exact_geometry import (compute, polygon_region, lambert, bands,
                              RA0, SIN_DEC0, COS_DEC0, DEG2_PER_SR)
 
@@ -31,6 +32,7 @@ ZK = ROOT/"Zhenkai"
 FWHM = {"F356W":115., "F410M":135., "F444W":145.}  # approximate mas
 KNOWN = {387132, 1651050}
 EXPOSURE = re.compile(r"^jw\d{11}_\d{5}_\d{5}_nrc[ab](?:long|[1-4])$", re.I)
+MOSAIC = re.compile(r"^jw\d{5}-[oc]\d+_t\d+_nircam_[a-z0-9-]+$", re.I)
 
 def say(x):
     print(x, flush=True)
@@ -90,12 +92,12 @@ def wht_sample(wht,sci,ra,dec):
             out[ii[jj]]=a.data[iy[jj],ix[jj]]
         return out
 
-def rows_and_pairs(raw, survey, gap):
-    """Only actual detector exposure IDs, not combined mosaics."""
+def rows_and_pairs(raw, survey, gap, mode):
+    """Select one product family; do not double count CAL and i2d."""
     rows=[]
     for r in raw.itertuples(index=False):
         name=str(r.obs_id).lower()
-        if not EXPOSURE.fullmatch(name):
+        if not (EXPOSURE if mode=='cal' else MOSAIC).fullmatch(name):
             continue
         if (str(r.dataRights).upper()!="PUBLIC" or
             str(r.obs_collection).upper()!="JWST" or
@@ -107,18 +109,18 @@ def rows_and_pairs(raw, survey, gap):
         if len(f)!=1:
             continue
         t0,t1=float(r.t_min),float(r.t_max)
-        if not np.isfinite(t0+t1) or t1<t0 or t1-t0>1:
+        if not np.isfinite(t0+t1) or t1<t0 or t1-t0>(1 if mode=='cal' else 30):
             continue
         geom=polygon_region(r.s_region).intersection(survey)
         if geom.is_empty or geom.area<=0:
             continue
-        rows.append(dict(obs_id=name,filename=name+"_cal.fits",band=f.pop(),
+        rows.append(dict(obs_id=name,filename=name+("_cal.fits" if mode=="cal" else "_i2d.fits"),band=f.pop(),
                          program=str(r.proposal_id).removesuffix(".0").lstrip("0"),
-                         t0=t0,t1=t1,geom=geom,visit=name[:13]))
+                         t0=t0,t1=t1,geom=geom,visit=name[:13] if mode=="cal" else name,mode=mode))
     # Exact exposure ID duplicates are not independent measurements.
     rows=list({r["obs_id"]:r for r in rows}.values())
     if not rows:
-        raise RuntimeError("No detector-level exposures in frozen MAST metadata")
+        raise RuntimeError("No matching CAL/i2d observations in frozen MAST metadata")
     geoms=[r["geom"] for r in rows]
     tree=STRtree(geoms)
     pairs=[]
@@ -142,10 +144,10 @@ def local_index(root, cache):
     for directory, dirs, files in os.walk(root):
         dirs[:]=[d for d in dirs if d not in {".git","__pycache__"}]
         for name in files:
-            if name.lower().endswith("_cal.fits"):
+            if name.lower().endswith(("_cal.fits","_i2d.fits")):
                 result.setdefault(name.lower(),Path(directory)/name)
     # Prefer local archive copies over temporary downloads.
-    for p in cache.glob("*_cal.fits"):
+    for p in list(cache.glob("*_cal.fits"))+list(cache.glob("*_i2d.fits")):
         result.setdefault(p.name.lower(),p)
     return result
 
@@ -168,41 +170,47 @@ def obtain(r, local, cache, download, reserve_gb):
                         "--max-time","1800","--silent","--show-error",
                         "--output",str(part),url],check=True)
         if part.stat().st_size<1024*1024:
-            raise ValueError("Suspiciously small CAL download")
+            raise ValueError("Suspiciously small JWST download")
         part.replace(target)
     finally:
         part.unlink(missing_ok=True)
     return target,True
 
 def cal_samples(path,r,ra,dec,idx):
-    """Sample detector ERR/DQ with distortion-aware gWCS; no FITS WCS fallback."""
+    """Sample CAL with gWCS/DQ, or a dated i2d observation with SCI WCS/WHT."""
     with fits.open(path,memmap=True,lazy_load_hdus=True) as h:
         hdr=h[0].header
         f=str(hdr.get("FILTER","")).upper()
-        t0=float(hdr.get("EXPSTART",np.nan)); t1=float(hdr.get("EXPEND",np.nan))
+        t0=float(hdr.get("EXPSTART",hdr.get("MJD-BEG",np.nan))); t1=float(hdr.get("EXPEND",hdr.get("MJD-END",np.nan)))
         prog=str(hdr.get("PROGRAM","")).lstrip("0")
         if (f!=r["band"] or prog!=r["program"] or not np.isfinite(t0+t1)
             or t1<t0 or abs(t0-r["t0"])>.1 or abs(t1-r["t1"])>.1):
-            raise ValueError("CAL filter/program/date disagrees with frozen metadata")
-        try:
-            from stdatamodels import asdf_in_fits
-        except ImportError:
-            asdf_in_fits=None
-        if asdf_in_fits is not None:
-            with asdf_in_fits.open(h) as af:
-                w=af.tree["meta"]["wcs"]
-                x,y=w.invert(ra[idx],dec[idx])
+            raise ValueError("FITS filter/program/date disagrees with frozen metadata")
+        er=h["ERR"]; sc=h["SCI"]
+        if r["mode"]=="i2d":
+            w=celestial(h,sc)
+            x,y=w.all_world2pix(ra[idx],dec[idx],0,quiet=True)
+            mask=h["WHT"]
         else:
             try:
-                from stdatamodels.jwst import datamodels
+                from stdatamodels import asdf_in_fits
             except ImportError:
-                from jwst import datamodels
-            with datamodels.open(str(path)) as dm:
-                x,y=dm.meta.wcs.invert(ra[idx],dec[idx])
+                asdf_in_fits=None
+            if asdf_in_fits is not None:
+                with asdf_in_fits.open(h) as af:
+                    w=af.tree["meta"]["wcs"]
+                    x,y=w.invert(ra[idx],dec[idx])
+            else:
+                try:
+                    from stdatamodels.jwst import datamodels
+                except ImportError:
+                    from jwst import datamodels
+                with datamodels.open(str(path)) as dm:
+                    x,y=dm.meta.wcs.invert(ra[idx],dec[idx])
+            mask=h["DQ"]
         x=np.asarray(x); y=np.asarray(y)
-        er=h["ERR"]; dq=h["DQ"]; sc=h["SCI"]
-        if er.shape!=dq.shape or er.shape!=sc.shape:
-            raise ValueError("SCI/ERR/DQ shape mismatch")
+        if er.shape!=mask.shape or er.shape!=sc.shape:
+            raise ValueError("SCI/ERR/mask shape mismatch")
         ny,nx=er.shape
         good=np.isfinite(x+y)&(x>=3)&(x<nx-4)&(y>=3)&(y<ny-4)
         ii=idx[good]; ix=np.rint(x[good]).astype(int); iy=np.rint(y[good]).astype(int)
@@ -216,25 +224,26 @@ def cal_samples(path,r,ra,dec,idx):
         if not np.isfinite(sr) or not 0<sr<1e-10:
             raise ValueError("Missing/invalid PIXAR_SR")
         pixmas=np.sqrt(sr)*180/np.pi*3600000
-        if not 45<pixmas<80:
-            raise ValueError("Unexpected long-wave detector pixel scale")
-        # DQ data can be FITS-scaled; reading it once per detector is small.
-        # Astropy may reject memmap access to BZERO/BSCAL, use section instead.
+        if not (15<pixmas<100 if r["mode"]=="i2d" else 45<pixmas<80):
+            raise ValueError("Unexpected image pixel scale")
+        # Per-observation products are not combined with overlapping CAL data.
+        # Reject bad central/core pixels; WHT>0 for i2d, DQ mask for CAL.
         try:
-            d=dq.data
+            d=mask.data
         except ValueError:
             with fits.open(path,memmap=False) as hh:
-                d=np.asarray(hh["DQ"].data,dtype=np.uint32)
-        d=np.asarray(d,dtype=np.uint32)
+                d=np.asarray(hh["DQ" if r["mode"]=="cal" else "WHT"].data)
+        if r["mode"]=="cal":
+            d=np.asarray(d,dtype=np.uint32)
         e=er.data; im=sc.data
-        # Reject target-centre bad pixels and require all of 3x3 core usable.
-        # Bits: DO_NOT_USE=1, SATURATED=2, JUMP_DET=4, OUTLIER=16.
         vals=[]; usable=np.ones(len(ii),bool)
         for dy in (-1,0,1):
             for dx in (-1,0,1):
                 xx,yy=ix+dx,iy+dy
                 z=e[yy,xx]
-                ok=np.isfinite(z)&(z>0)&np.isfinite(im[yy,xx])&((d[yy,xx]&23)==0)
+                mv=d[yy,xx]
+                m=(np.isfinite(mv)&(mv>0)) if r["mode"]=="i2d" else ((mv&31)==0)
+                ok=np.isfinite(z)&(z>0)&np.isfinite(im[yy,xx])&m
                 usable&=ok
                 vals.append(np.where(ok,z,np.nan))
         noise=np.median(np.stack(vals),axis=0)
@@ -324,6 +333,7 @@ def main():
     p.add_argument("--cache",type=Path,default=None)
     p.add_argument("--step-arcsec",type=float,default=12)
     p.add_argument("--baseline-days",type=float,default=365)
+    p.add_argument("--product-mode",choices=["i2d","cal"],default="i2d",help="i2d observation-level products cover more of frozen MAST geometry; CAL is an independent audit")
     p.add_argument("--download",action="store_true")
     p.add_argument("--keep-downloads",action="store_true")
     p.add_argument("--reserve-gb",type=float,default=10)
@@ -347,7 +357,9 @@ def main():
     mask=masks[str(int(a.baseline_days))]["f444w_plus_red"]
     mem.to_csv(out/"geometric_membership.csv",index=False)
     (out/"geometric_summary.json").write_text(json.dumps(geo,indent=2))
-    rows,pairs,keep=rows_and_pairs(raw,survey,a.baseline_days)
+    rows,pairs,keep=rows_and_pairs(raw,survey,a.baseline_days,a.product_mode)
+    planned_mask=unary_union([rows[i]["geom"].intersection(rows[j]["geom"]) for i,j in pairs])
+    planned_area=float(planned_mask.area*DEG2_PER_SR)
     plan=pd.DataFrame([{k:v for k,v in rows[i].items() if k!="geom"} for i in keep])
     local=local_index(a.root,cache)
     plan["local"]=plan.filename.isin(local)
@@ -355,7 +367,8 @@ def main():
     programs=plan.groupby(["program","band"]).agg(exposures=("filename","size"),
         first_mjd=("t0","min"),last_mjd=("t1","max")).reset_index()
     programs.to_csv(out/"program_inventory.csv",index=False)
-    say("Exposure plan: "+str(len(plan))+" CAL files; local "+str(int(plan.local.sum())))
+    say("Product plan: "+str(len(plan))+" "+a.product_mode+" files; local "+str(int(plan.local.sum())))
+    say("Eligible product-pair geometric area: %.6f deg2 (all-red archive mask %.6f deg2)"%(planned_area,mask.area*DEG2_PER_SR))
     say(programs.to_string(index=False))
     if a.inventory_only:
         return
@@ -430,12 +443,15 @@ def main():
             "geometric_candidate_count":int(geometric[ng:].sum()),
             "planned_exposures":len(keep),"processed_or_cached":len(samples),
             "failed_exposures":sum(z["status"]=="FAILED" for z in audit),
-            "grid_signature":signature,"scenarios":[],
+            "grid_signature":signature,"product_mode":a.product_mode,
+            "planned_product_pair_area_deg2":planned_area,
+            "planned_product_pair_wht_area_deg2":float((contains_xy(planned_mask,x[:ng],y[:ng])&valid_wht[:ng]).sum()*area),
+            "scenarios":[],
             "warnings":["Conditional sensitivity to apparent displacement, not intrinsic proper motion or confirmed BD fraction.",
                 "Gaussian PSF/ERR approximation, assumed cross-filter colors, independent detector ERR, and assumed registration floor.",
                 "No injection recovery, empirical local registration, blending, population velocities, or parallax modeling yet.",
                 "Frozen public MAST exposure metadata; F277W excluded from sensitivity because these are F277W dropouts.",
-                "Visit-level inverse-variance approximation; missing products lower modeled coverage.",
+                "CAL visit-level inverse-variance approximation; i2d observation products evaluated independently, not coadded with each other; missing products lower modeled coverage.",
                 "Geometric mask includes F277W; sensitivity uses actual F356W/F410M/F444W only.",
                 "Area denominator WHT-positive, not full photometric selection completeness.",
                 "Repeat at finer grid and empirically calibrate before manuscript use."]}
