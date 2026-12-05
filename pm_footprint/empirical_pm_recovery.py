@@ -374,6 +374,24 @@ def summarize(sites,trials,info,out):
                 candidate_sites_tested=len(cc),
                 candidate_sites_recovery_ge_half=int((cc>=.5).sum())))
     res=pd.DataFrame(rows); res.to_csv(out/"empirical_area.csv",index=False)
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        fig,ax=plt.subplots(figsize=(8,5))
+        for (mag,ratio),g in res[res.mu>0].groupby(["mag","ratio"]):
+            g=g.sort_values("mu")
+            x=g.mu.to_numpy(); lo=g.conditional_area_fraction_lower.to_numpy()*100
+            hi=g.conditional_area_fraction_upper.to_numpy()*100
+            ax.plot(x,lo,"o-",label="m444=%g, flux ratio=%g"%(mag,ratio))
+            ax.fill_between(x,lo,hi,alpha=.12)
+        ax.axhline(frac*100,ls="--",color=".4",label="Geometric overlap")
+        ax.set(xlabel="Injected apparent motion (mas/yr)",ylabel="Effective recovery-weighted area (%)",
+               ylim=(0,100),title="Pilot empirical recovery; shading: missing-site range")
+        ax.legend(fontsize=8); fig.tight_layout()
+        fig.savefig(out/"empirical_area.png",dpi=180); plt.close(fig)
+    except Exception as exc:
+        say("Plot failed; numerical outputs retained: "+str(exc))
     if len(trials):
         t=trials.copy()
         t["scale"]=[factors[(m,r)][0] for m,r in zip(t.mag,t.ratio)]
