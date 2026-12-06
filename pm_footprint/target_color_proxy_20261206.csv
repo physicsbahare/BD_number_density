@@ -1,0 +1,7 @@
+candidate_id,ratio_f356w,ratio_f410m,scenario,provenance
+387132,0.161,0.920,central_proxy,"Earlier aperture photometry: F356W=0.01468+/-0.00461 uJy, F410M=0.08319+/-0.00945 uJy; F444W=0.120445+/-0.00657 uJy. 0.2 arcsec aperture; approximate EE=0.7555/0.7511. Verify against forced_photometry originals."
+387132,0.110,0.804,lower_stat_proxy,"Approximate propagated statistical uncertainty only; EE systematic not included."
+387132,0.213,1.035,upper_stat_proxy,"Approximate propagated statistical uncertainty only; EE systematic not included."
+1651050,0.133,,central_proxy,"Earlier aperture F356W=0.03086+/-0.00516 uJy; F444W=0.307587+/-0.007553 uJy. 0.2 arcsec aperture; approximate EE=0.7555. Verify against forced_photometry originals."
+1651050,0.110,,lower_stat_proxy,"Approximate propagated statistical uncertainty only; EE systematic not included."
+1651050,0.155,,upper_stat_proxy,"Approximate propagated statistical uncertainty only; EE systematic not included."
