@@ -184,14 +184,22 @@ def self_test():
     w.wcs.cdelt=[-.03/3600,.03/3600];w.wcs.ctype=["RA---TAN","DEC--TAN"]
     ww=w.deepcopy();ww.wcs.crpix += [1.2,-.2]
     yy,xx=np.indices((201,201))
-    h=fits.PrimaryHDU((1000*yy+xx).astype(float))
-    wt,info=aligned_weight(h,w,h,ww,150.,2.)
-    assert wt.shape==(61,61) and np.array_equal(wt,h.data[70:131,71:132])
-    assert np.isclose(info["wht_dx_center_pix"],1.2,atol=1e-5)
-    assert np.isclose(info["wht_dy_center_pix"],-.2,atol=1e-5)
-    assert info["wht_remapped_fraction"]==1.
-    wt,info=aligned_weight(h,w,h,w,150.,2.)
-    assert np.array_equal(wt,h.data[70:131,70:131])
+    # ImageHDU.section requires a file-backed HDU. Exercise the same
+    # on-disk section-reading path used for the real science mosaics.
+    from tempfile import TemporaryDirectory
+    data=(1000*yy+xx).astype(float)
+    with TemporaryDirectory() as tmp:
+        path=Path(tmp)/"wht_test.fits"
+        fits.PrimaryHDU(data).writeto(path)
+        with fits.open(path,memmap=True,lazy_load_hdus=True) as hdul:
+            h=hdul[0]
+            wt,info=aligned_weight(h,w,h,ww,150.,2.)
+            assert wt.shape==(61,61) and np.array_equal(wt,data[70:131,71:132])
+            assert np.isclose(info["wht_dx_center_pix"],1.2,atol=1e-5)
+            assert np.isclose(info["wht_dy_center_pix"],-.2,atol=1e-5)
+            assert info["wht_remapped_fraction"]==1.
+            wt,info=aligned_weight(h,w,h,w,150.,2.)
+            assert np.array_equal(wt,data[70:131,70:131])
     print("SCI-to-WHT mapping self-test passed",flush=True)
 
 def run(a):
