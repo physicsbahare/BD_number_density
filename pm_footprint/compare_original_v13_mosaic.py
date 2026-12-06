@@ -23,7 +23,8 @@ def find(root,name):
     if len(hits)!=1:raise RuntimeError(f"Expected unique {name}: {hits}")
     return hits[0]
 def image_hdu(h):
-    z=[x for x in h if len(x.shape or ())==2 and min(x.shape)>100000]
+    z=[x for x in h if isinstance(x,(fits.PrimaryHDU,fits.ImageHDU,fits.CompImageHDU))
+       and len(getattr(x,"shape",()) or ())==2 and min(x.shape)>100000]
     if len(z)!=1:raise ValueError("Expected one original large mosaic HDU")
     return z[0]
 def get_stamp(h,w,ra,dec,half=1.3):
