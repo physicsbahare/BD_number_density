@@ -188,7 +188,10 @@ def run(a):
     print("SExtractor status",side.match_status.value_counts().to_dict(),flush=True)
     sci=unique_file(a.root,"F444W_psf_matched_F444W_SCI_v13_bkgsub.fits")
     wht=unique_file(a.root,"F444W_psf_matched_F444W_WHT_v13.fits")
-    psf=unique_file(a.root,"psf_F444W_003.fits")
+    # Preserve the exact PSF path used in the original BD Step 02C.
+    psf=a.psf if a.psf is not None else a.root/"F444W_catalog_update"/"psf_F444W_003.fits"
+    if not psf.is_file():raise FileNotFoundError(f"Original PSF missing: {psf}; specify --psf explicitly")
+    print(f"Using PSF: {psf}",flush=True)
     crop,psfinfo=load_psf(psf)
     if not all(3<=psfinfo[k]<=10 for k in ("fwhm_x_pixels","fwhm_y_pixels")):
         raise ValueError("PSF sampling not consistent with original BD sanity test")
@@ -256,5 +259,6 @@ def run(a):
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root",type=Path,default=ROOT);p.add_argument("--sidecar",type=Path,default=SIDE)
+    p.add_argument("--psf",type=Path,default=None,help="Explicit PSF file; defaults to original BD Step 02C path under --root")
     p.add_argument("--out",type=Path,default=Path.home()/"Dave125_morphology_audit")
     run(p.parse_args())
