@@ -38,7 +38,7 @@ def get_product(name,uri,index,cache,budget):
     temp.replace(p);index[name]=p
     return p
 
-def measure(h,w,r):
+def measure(h,w,r,gallery=None):
     sc,er,dq=h["SCI"],h["ERR"],h["DQ"]
     x,y=w.invert(float(r.ra_deg),float(r.dec_deg))
     x,y=float(np.asarray(x).squeeze()),float(np.asarray(y).squeeze())
@@ -60,6 +60,24 @@ def measure(h,w,r):
     rec=dict(status="MEASURED",x_detector=x,y_detector=y,pixel_scale_arcsec=pix,
              dq_center=int(bits[yc-y0,xc-x0]),n_core_pixels=int(core.sum()),
              n_bad_core_pixels=int((core&~valid).sum()),core_dq_or=int(np.bitwise_or.reduce(bits[core])) if core.any() else -1)
+    if gallery is not None:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        try:
+            xlo,xhi=max(0,int(round(cx))-11),min(im.shape[1],int(round(cx))+12)
+            ylo,yhi=max(0,int(round(cy))-11),min(im.shape[0],int(round(cy))+12)
+            p=im[ylo:yhi,xlo:xhi];v=valid[ylo:yhi,xlo:xhi]
+            med=np.median(p[v]) if v.any() else 0.;sig=mad(p[v])
+            if not np.isfinite(sig) or sig<=0:sig=1e-9
+            fig,axs=plt.subplots(1,2,figsize=(5.6,2.8))
+            axs[0].imshow(np.arcsinh((p-med)/sig),origin="lower",cmap="gray",interpolation="nearest",vmin=np.arcsinh(-3),vmax=np.arcsinh(15))
+            axs[1].imshow(~v,origin="lower",cmap="gray",interpolation="nearest")
+            for ax in axs:
+                ax.plot(cx-xlo,cy-ylo,"r+",ms=8);ax.set_xticks([]);ax.set_yticks([])
+            axs[0].set_title("Native CAL SCI");axs[1].set_title("Invalid / masked")
+            fig.suptitle(gallery.stem,fontsize=8);fig.tight_layout();fig.savefig(gallery,dpi=105);plt.close(fig)
+        except Exception as exc:rec["gallery_error"]=repr(exc)
     # An edge-truncated or masked aperture is unknown, never a nondetection.
     if min(cx,cy,im.shape[1]-1-cx,im.shape[0]-1-cy)<11 or not valid[core].all() or (ann&valid).sum()<50:
         return rec|dict(status="MASKED_OR_EDGE")
@@ -105,6 +123,7 @@ def main(a):
     raw=pd.read_csv(a.metadata).drop_duplicates("obs_id")
     c=priority.set_index("candidate_id")
     cache=a.out/"downloads";cache.mkdir(exist_ok=True)
+    gallery=a.out/"cal_cutouts";gallery.mkdir(exist_ok=True)
     index=load_index(a.root);budget=[a.max_downloads]
     counts={int(i):0 for i in priority.candidate_id};seen=set();rows=[];product_rows=[]
     # Each observation is processed once; prioritise known movers and old
@@ -140,7 +159,7 @@ def main(a):
                         for i in todo:
                             seen.add((int(i),name))
                             rec0=dict(candidate_id=int(i),obs_id=obs,filename=name,mjd=h[0].header.get("EXPSTART"),detector=h[0].header.get("DETECTOR"))
-                            try:v=measure(h,w,c.loc[i])
+                            try:v=measure(h,w,c.loc[i],gallery/(str(i)+"_"+name+".png"))
                             except Exception as e:v=dict(status="UNKNOWN",reason=repr(e))
                             rows.append(rec0|v)
                             if v["status"]=="MEASURED":counts[int(i)]+=1
