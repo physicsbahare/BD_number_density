@@ -206,7 +206,13 @@ def run(a):
     # Independent training: grid sites separated from ALL catalog sources
     # and each other by >40 arcsec (non-overlapping 30-arcsec patches).
     # Candidate ranking and training positions do not depend on PM outcomes.
-    pool=[int(q) for q in eligible if min(lookup[int(q)])>=0]
+    # Prefer training positions in the same preselected image pairs as
+    # the seven candidate sites, so no new FITS are needed just for training.
+    # Independent sky positions are not independent exposures: retain this
+    # distinction in the output. Do not widen the set based on PM results.
+    candidate_pairs={lookup[int(r.site)] for r in cp.itertuples(index=False)
+                     if r.f410m_geometry and r.f410m_pixel_pair}
+    pool=[int(q) for q in eligible if lookup[int(q)] in candidate_pairs]
     rng=np.random.default_rng(6434);rng.shuffle(pool)
     tr=[]
     def sep(q,other):
@@ -216,14 +222,34 @@ def run(a):
         if tr and np.min(sep(q,np.asarray(tr)))<=40:continue
         tr.append(q)
         if len(tr)>=a.train_sites:break
-    plan=[dict(site=q,kind="area_train",candidate_id=-1) for q in tr]
-    plan += [dict(site=int(r.site),kind="candidate",candidate_id=int(r.candidate_id))
-             for r in cp.itertuples(index=False) if r.f410m_geometry and r.f410m_pixel_pair]
+    # Run the seven real candidate positions first; independent training
+    # is scored only later. Fewer than ten training sites remains insufficient.
+    plan=[dict(site=int(r.site),kind="candidate",candidate_id=int(r.candidate_id))
+          for r in cp.itertuples(index=False) if r.f410m_geometry and r.f410m_pixel_pair]
+    plan += [dict(site=q,kind="area_train",candidate_id=-1) for q in tr]
     pd.DataFrame(plan).to_csv(out/"f410m_plan.csv",index=False)
     cache=out/"f410m_patches";cache.mkdir(exist_ok=True)
     downloads=out/"downloads";downloads.mkdir(exist_ok=True)
     local=p1.local_index(a.root,downloads)
-    ident=dict(plan=plan,pairs={str(p["site"]):list(lookup[p["site"]]) for p in plan},repeats=a.repeats,
+    # Preplan at most three noise-ranked alternatives for each F410M
+    # candidate. The next pair may be used ONLY when an earlier pair
+    # fails loading or registration, never because the target q is low.
+    alternatives={}
+    for item in plan:
+        q=item["site"];choices=[lookup[q]]
+        if item["kind"]=="candidate":
+            # Restrict to products selected for the seven candidates.
+            # This avoids downloading dozens of alternate images.
+            selected_products={k for pair in candidate_pairs for k in pair}
+            remain=[pair for pair in allowed if pair not in choices and
+                    pair[0] in selected_products and pair[1] in selected_products]
+            for _ in range(2):
+                if not remain:break
+                pair=tuple(map(int,s2.select_pairs(a.phase1,info,rows,remain,keep,np.array([q]))[0]))
+                if min(pair)<0:break
+                choices.append(pair);remain=[p for p in remain if p!=pair]
+        alternatives[q]=choices
+    ident=dict(plan=plan,pairs={str(q):[list(p) for p in v] for q,v in alternatives.items()},repeats=a.repeats,
         train_repeats=a.train_repeats,source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         stage3_sha256=hashlib.sha256(Path(s3.__file__).read_bytes()).hexdigest(),
         stage4_sha256=hashlib.sha256(Path(s4.__file__).read_bytes()).hexdigest())
@@ -231,15 +257,27 @@ def run(a):
     if ip.exists() and json.loads(ip.read_text())!=ident:raise RuntimeError("F410M run identity differs; use a new output directory")
     ip.write_text(json.dumps(ident,indent=2))
     tc=out/"trial_cache";tc.mkdir(exist_ok=True)
-    trials=[];audit=[]
+    trials=[];audit=[];attempts=[]
     from types import SimpleNamespace
     for item in plan:
         q=item["site"];train=item["kind"]=="area_train";i,j=lookup[q];n=a.train_repeats if train else a.repeats
         rec=dict(**item,ref_file=rows[i]["filename"],second_file=rows[j]["filename"],status="UNKNOWN",reason="")
         try:
-            p,b=[s2.Patch(ensure_patch(q,k,rows,ra,dec,work,cache,downloads,local,a.download)) for k in (i,j)]
-            if p.band!="F444W" or b.band!="F410M":raise ValueError("Wrong band")
-            frames=make_frames(p,b)
+            frames=None
+            for i,j in alternatives[q]:
+                attempt=dict(site=q,kind=item["kind"],ref_file=rows[i]["filename"],second_file=rows[j]["filename"])
+                try:
+                    p,b=[s2.Patch(ensure_patch(q,k,rows,ra,dec,work,cache,downloads,local,a.download)) for k in (i,j)]
+                    if p.band!="F444W" or b.band!="F410M":raise ValueError("Wrong band")
+                    frames=make_frames(p,b)
+                    attempt.update(status="REGISTERED",reason="")
+                except Exception as exc:
+                    attempt.update(status="FAILED",reason=repr(exc))
+                attempts.append(attempt);pd.DataFrame(attempts).to_csv(out/"f410m_pair_attempts.csv",index=False)
+                if frames is not None:
+                    rec.update(ref_file=rows[i]["filename"],second_file=rows[j]["filename"])
+                    break
+            if frames is None:raise RuntimeError("All preplanned F410M pairs failed loading or registration")
             A,B,shift,res,C=frames
             if not train:
                 # Measure actual source even if injection execution later fails.
@@ -303,6 +341,7 @@ def run(a):
         notes=["Real-source search uses one selected i2d pair per filter, same 100 mas/yr policy; not full multi-visit CAL analysis.",
         "Forced flux at stationary registered position is signed, not a motion-independent nondetection limit.",
         "F410M template ratio 0.920 is an approximate photometric proxy; recovery uses the same metric as F356W templates.",
+        "F410M fallback pairs are preplanned using noise/baseline, tried only after loading/registration failure; training sites share selected images but are spatially separated.",
         "Unknown or failed registration is not zero completeness. Seven F410M locations do not validate a survey false-alarm probability.",
         "Additional nominal leads must be visually vetted and reproduced with original independent CAL visits; no new mover automatically confirmed."])
     (out/"summary.json").write_text(json.dumps(summary,indent=2))
