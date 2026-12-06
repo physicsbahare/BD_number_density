@@ -315,11 +315,27 @@ def self_test():
         r=trial(a,b,np.zeros(2),np.zeros((8,2)),np.eye(2)*1e-8,22.,.3,50.,rng,100.,(.02,4.))
         assert r["matched"] and r["detected"] and r["q"]>5,r
         assert 60<np.hypot(r["dx_mas"],r["dy_mas"])<140,r
-        # Inject a stationary distinct bright competitor in both images. The
-        # test is on the observed first/second images, not truth matching.
+        # Isolated stationary source must also be associated correctly.
         sky=np.array([.02,-.03]); early=a.injected(sky,2.,rng); late=b.injected(sky,.6,rng)
         ans,reason=associate(a,b,np.zeros(2),sky,early,late,.3,(.02,4.))
         assert ans is not None,reason
+        # Deterministic association unit tests with a stationary unrelated
+        # early+late source, and with two plausible second-epoch objects.
+        class Mock:
+            def __init__(self,band,lists):
+                from types import SimpleNamespace
+                self.p=SimpleNamespace(band=band,pix=.06)
+                self.lists=iter(lists)
+            def candidates(self,*args): return next(self.lists)
+        ref=(np.array([0.,0.]),20.,1.)
+        other=(np.array([.25,0.]),20.,.3)
+        true=(np.array([0.,.10]),20.,.3)
+        ans,why=associate(Mock("F444W",[[ref],[ref,other]]),Mock("F356W",[[other,true]]),
+                         np.zeros(2),np.zeros(2),None,None,.4,(.02,4.))
+        assert why=="ACCEPTED" and np.allclose(ans[1][0],true[0])
+        ans,why=associate(Mock("F444W",[[ref],[ref]]),Mock("F356W",[[other,true]]),
+                         np.zeros(2),np.zeros(2),None,None,.4,(.02,4.))
+        assert why=="AMBIGUOUS_SECOND" and ans is None
     say("Synthetic PSF flux, isolated-source association and motion test passed")
 
 def main():
@@ -394,7 +410,8 @@ def main():
                 t=pd.DataFrame(records)
                 tmp=f.with_suffix(".tmp");t.to_csv(tmp,index=False);tmp.replace(f)
                 rec=dict(site=q,status="TESTED",reason="",ref_file=names[0],
-                         second_file=names[1],n_controls=len(resid),baseline_year=float((b.mjd-p.mjd)/365.25))
+                         second_file=names[1],n_controls=len(resid),baseline_year=float((b.mjd-p.mjd)/365.25),
+                         mjd_ref=float(p.mjd),mjd_second=float(b.mjd))
                 meta.write_text(json.dumps(rec))
             frames.append(t)
         except Exception as exc:
@@ -411,8 +428,8 @@ def main():
         t.to_csv(out/"target_trials.csv.gz",index=False)
         t.groupby(["candidate_id","band_second","mag","ratio","mu"]).agg(
             n=("hit_nominal","size"),hits=("hit_nominal","sum"),
-            fraction=("hit_nominal","mean"),wrong=("detected",lambda x: int(x.sum()))
-        ).reset_index().drop(columns="wrong").to_csv(out/"target_recovery.csv",index=False)
+            fraction=("hit_nominal","mean"),n_detected=("detected","sum"),n_matched=("matched","sum")
+        ).reset_index().to_csv(out/"target_recovery.csv",index=False)
     else:
         summarize(t,sites,info,out)
     (out/"summary.json").write_text(json.dumps(dict(mode=a.mode,psf=a.psf,
