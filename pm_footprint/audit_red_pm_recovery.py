@@ -146,27 +146,27 @@ def get_frame(p,variant,profiles):
     profile=profiles[(p.band,mode)]
     return ConsistentFrame(p,profile) if variant=="ee_consistent" else s3.Frame(p,profile)
 
-def calibrate(t):
-    keys=["variant","mag","ratio"]
+def calibrate(t,by_band=False):
+    keys=["variant","mag","ratio"]+(["band_second"] if by_band else [])
     factors={}
     train=t[(t.kind=="area_train")&(t.mu==0)&t.detected&t.matched]
     for k,g in train.groupby(keys):
         if len(g)>=30 and g.site.nunique()>=10:
             factors[k]=(max(1.,float(np.quantile(g.q,.9)/np.sqrt(chi2.ppf(.9,2)))),"CALIBRATED")
     t=t.copy()
-    f=[factors.get((v,m,r),(1.,"INSUFFICIENT_NULLS")) for v,m,r in zip(t.variant,t.mag,t.ratio)]
+    f=[factors.get(k,(1.,"INSUFFICIENT_NULLS")) for k in t[keys].itertuples(index=False,name=None)]
     t["scale"]=[a for a,b in f];t["calibration"]=[b for a,b in f]
     t["hit"]=t.detected&(t.q>=5*t.scale)&((t.mu==0)|(t.matched&(t.q_error<=3*t.scale)))
     return t
 
 def summarize(t,sites,info,out,mode):
-    t=calibrate(t);t.to_csv(out/"trials.csv.gz",index=False)
+    t=calibrate(t,by_band=(mode=="grid"));t.to_csv(out/"trials.csv.gz",index=False)
     t["wrong"]=t.detected&~t.matched
     test=t[t.kind=="area_test"]
     summary=test.groupby(["variant","mag","ratio","mu"],as_index=False).agg(
         n=("hit","size"),detected=("detected","sum"),matched=("matched","sum"),hits=("hit","sum"),
         wrong=("wrong","sum"),snr1_median=("snr1","median"),snr2_median=("snr2","median"),
-        scale=("scale","first"),calibration=("calibration","first"))
+        scale=("scale","median"),calibration=("calibration",lambda a:"CALIBRATED" if (a=="CALIBRATED").all() else "PARTIAL_OR_INSUFFICIENT"))
     summary.to_csv(out/"ablation.csv",index=False)
     test.groupby(["variant","mag","ratio","mu","reason"]).size().rename("n").reset_index().to_csv(out/"reasons.csv",index=False)
     # Keep the all-area denominator and missing-site bounds exactly explicit.
@@ -180,7 +180,7 @@ def summarize(t,sites,info,out,mode):
         rows.append(dict(variant=v,mag=m,ratio=r,mu=mu,area_fraction_lower=lo.mean()*frac,
                          area_fraction_upper=hi.mean()*frac,bootstrap_lo=np.quantile(bs,.025),
                          bootstrap_hi=np.quantile(bs,.975),unknown_sites=int(miss.sum()),
-                         scale=g.scale.iloc[0],calibration=g.calibration.iloc[0]))
+                         scale=float(g.scale.median()),calibration="CALIBRATED" if (g.calibration=="CALIBRATED").all() else "PARTIAL_OR_INSUFFICIENT"))
     pd.DataFrame(rows).to_csv(out/"area.csv",index=False)
     # The population reader expects a single variant and a complete grid;
     # no acceptance of ablation mode as a folding input.
