@@ -23,11 +23,11 @@ from . import empirical_pm_recovery as s2
 VARIANTS=("gaussian_old","ee_old","ee_consistent")
 SCENARIOS=[(26.2,.1),(26.2,.3),(26.2,1.),(25.2,.3)]
 MOTIONS=[0.,20.,23.,50.,57.6,100.]
-# The expanded grid deliberately retains the <=100 mas/yr association policy.
-# Out-of-grid motions/fluxes must remain unknown when folding population counts.
+# Extended search is a distinct policy from the 100 mas/yr ablation.
+# Its stationary nulls are measured anew; never mix the two search radii.
 GRID_MAGS=[22.2,24.2,25.2,26.2,27.2]
 GRID_RATIOS=[.01,.03,.1,.3,1.,3.]
-GRID_MUS=[0.,10.,20.,23.,35.,50.,57.6,75.,100.]
+GRID_MUS=[0.,10.,20.,23.,35.,50.,57.6,75.,100.,200.,400.,800.]
 ROOT=s2.ROOT
 
 def say(x):print(x,flush=True)
@@ -206,10 +206,10 @@ def run(a):
     info,sites,work=s3.load_stage2(a.phase2,a.phase1)
     variants=VARIANTS if a.mode=="ablation" else ("ee_consistent",)
     sc=SCENARIOS if a.mode=="ablation" else [(m,r) for m in GRID_MAGS for r in GRID_RATIOS]
-    mus=MOTIONS if a.mode=="ablation" else GRID_MUS
+    mus=MOTIONS if a.mode=="ablation" else [mu for mu in GRID_MUS if mu<=a.search_max]
     out=a.out/a.mode;out.mkdir(parents=True,exist_ok=True)
     sig=hashlib.sha256(Path(__file__).read_bytes()+Path(s3.__file__).read_bytes()+
-                str((a.mode,a.repeats,sc,mus)).encode()+str(work).encode()).hexdigest()
+                str((a.mode,a.repeats,a.search_max,sc,mus)).encode()+str(work).encode()).hexdigest()
     identity=out/"identity.json"
     if identity.exists() and json.loads(identity.read_text())["signature"]!=sig:
         raise RuntimeError("Existing run has different code/arguments; use new output directory")
@@ -236,7 +236,7 @@ def run(a):
                         for j,mu in enumerate(mus):
                             for k in range(a.repeats):
                                 rg=np.random.default_rng(np.random.SeedSequence([20261207,q,i,j,k]))
-                                z=s3.trial(A,B,shift,residual,C,mag,ratio,mu,rg,100.,(.005,4.))
+                                z=s3.trial(A,B,shift,residual,C,mag,ratio,mu,rg,a.search_max,(.005,4.))
                                 data.append(dict(site=q,kind=row.kind,band_second=b.band,variant=variant,
                                     mag=mag,ratio=ratio,mu=mu,repeat=k,
                                     noise1=A.noise,noise2=B.noise,**z))
@@ -254,11 +254,11 @@ def run(a):
     t=pd.concat(frames,ignore_index=True)
     summarize(t,sites,info,out,a.mode)
     (out/"summary.json").write_text(json.dumps(dict(mode=a.mode,psf="ee",n_trials=len(t),
-        attempted_sites=len(selected),completed_sites=len(frames),maxmu=100.,
+        attempted_sites=len(selected),completed_sites=len(frames),maxmu=a.search_max,
         status="CONDITIONAL_RECOVERY_NOT_AUTOMATICALLY_VALIDATED",
         notes=["Identical random injection positions across variants.",
                "EE-constrained circular PSF proxy; not empirical field-dependent PSF.",
-               "Search cap 100 mas/yr; brighter/fainter/redder/faster grid points remain unsupported.",
+               "Search cap %g mas/yr; out-of-grid brightness/colors/motions remain unsupported."%a.search_max,
                "SNR uses empirical local background with conservative weighted variance.",
                "Unknown sites bracketed; calibration on separate area sites.",
                "Ablation does not certify a 5-sigma tail or justify tuning to known movers."]),indent=2))
@@ -271,8 +271,11 @@ if __name__=="__main__":
     p.add_argument("--out",type=Path,default=ROOT/"Dave125_PM_stage4")
     p.add_argument("--mode",choices=["ablation","grid"],default="ablation")
     p.add_argument("--repeats",type=int,default=3)
+    p.add_argument("--search-max",type=float,default=100.)
     p.add_argument("--self-test",action="store_true")
     a=p.parse_args();self_test()
     if not a.self_test:
         if a.repeats<3:p.error("Require >=3 repeats")
+        if a.mode=="ablation" and a.search_max!=100.:p.error("Ablation must preserve 100 mas/yr search")
+        if a.mode=="grid" and a.search_max not in (100.,800.):p.error("Grid search cap must be 100 or 800")
         run(a)
