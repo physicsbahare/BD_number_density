@@ -188,7 +188,28 @@ def associate(a,b,shift,anchor,inj1,inj2,radius,wide_prior):
     if len(viable)!=1:return None,"AMBIGUOUS_SECOND"
     return (ref,viable[0]),"ACCEPTED"
 
-def trial(a,b,shift,residual,C,mag,ratio,mu,rng,maxmu,wide_prior):
+def legacy_on_same_frames(a,b,shift,C,sky,late,motion,inj1,inj2,radius):
+    # Original brightest-peak association, evaluated on exactly the same
+    # injected images. Includes the old Gaussian fit, so this compares the
+    # combined association+fitting pipeline, not matching in isolation.
+    r=dict(legacy_detected=False,legacy_matched=False,
+           legacy_q=np.nan,legacy_q_error=np.nan)
+    x=a.p.fit(sky,max(.12,2*a.p.pix),inj1)
+    if x is None:return r
+    y=b.p.fit(x[0]+shift,radius,inj2)
+    if y is None or min(x[1],y[1])<5:return r
+    d=y[0]-x[0]-shift
+    s1=.6*a.profile.fwhm/x[1];s2=.6*b.profile.fwhm/y[1]
+    inv=np.linalg.inv(C+np.eye(2)*(s1*s1+s2*s2))
+    err=d-motion
+    r.update(legacy_detected=True,
+        legacy_matched=bool(np.linalg.norm(x[0]-sky)<max(.5*a.profile.fwhm,3*s1)
+          and np.linalg.norm(y[0]-late)<max(.5*b.profile.fwhm,3*s2)),
+        legacy_q=float(np.sqrt(max(0,d@inv@d))),
+        legacy_q_error=float(np.sqrt(max(0,err@inv@err))))
+    return r
+
+def trial(a,b,shift,residual,C,mag,ratio,mu,rng,maxmu,wide_prior,paired=False):
     dt=(float(b.p.mjd)-float(a.p.mjd))/365.25
     sky=rng.uniform(-3.5,3.5,2)
     theta=rng.uniform(0,2*np.pi)
@@ -200,8 +221,13 @@ def trial(a,b,shift,residual,C,mag,ratio,mu,rng,maxmu,wide_prior):
     r=dict(q=np.nan,q_error=np.nan,matched=False,detected=False,reason="MASKED",
            snr1=np.nan,snr2=np.nan,ratio_fit=np.nan,dx_mas=np.nan,dy_mas=np.nan,
            theta=theta)
+    radius=.10+maxmu*abs(dt)/1000
+    if paired:
+        r.update(legacy_detected=False,legacy_matched=False,legacy_q=np.nan,legacy_q_error=np.nan)
     if inj1 is None or inj2 is None:return r
-    result,reason=associate(a,b,shift,sky,inj1,inj2,.10+maxmu*abs(dt)/1000,wide_prior)
+    if paired:
+        r.update(legacy_on_same_frames(a,b,shift,C,sky,late,motion,inj1,inj2,radius))
+    result,reason=associate(a,b,shift,sky,inj1,inj2,radius,wide_prior)
     r["reason"]=reason
     if result is None:return r
     x,y=result; d=y[0]-x[0]-shift
@@ -271,6 +297,24 @@ def summarize(t,sites,info,out):
     t["scale"]=[scales.get((m,r),(1.,"INSUFFICIENT_NULLS"))[0] for m,r in zip(t.mag,t.ratio)]
     t["calibration"]=[scales.get((m,r),(1.,"INSUFFICIENT_NULLS"))[1] for m,r in zip(t.mag,t.ratio)]
     t["hit"]=t.detected&(t.q>=5*t.scale)&((t.mu==0)|(t.matched&(t.q_error<=3*t.scale)))
+    if "legacy_q" in t.columns:
+        prev=t.rename(columns={"detected":"new_detected","matched":"new_matched","q":"new_q",
+                               "q_error":"new_q_error","legacy_detected":"detected",
+                               "legacy_matched":"matched","legacy_q":"q",
+                               "legacy_q_error":"q_error"})
+        oldsc=calibration(prev,keys)
+        t["legacy_scale"]=[oldsc.get((m,r),(1.,"INSUFFICIENT_NULLS"))[0] for m,r in zip(t.mag,t.ratio)]
+        t["legacy_calibration"]=[oldsc.get((m,r),(1.,"INSUFFICIENT_NULLS"))[1] for m,r in zip(t.mag,t.ratio)]
+        t["legacy_hit"]=t.legacy_detected&(t.legacy_q>=5*t.legacy_scale)&(
+           (t.mu==0)|(t.legacy_matched&(t.legacy_q_error<=3*t.legacy_scale)))
+        tt=t[t.kind=="area_test"].copy()
+        tt["wrong_new"]=tt.detected&~tt.matched
+        tt["wrong_legacy"]=tt.legacy_detected&~tt.legacy_matched
+        tt.groupby(["mag","ratio","mu"],as_index=False).agg(
+            trials=("hit","size"),new_hits=("hit","sum"),legacy_hits=("legacy_hit","sum"),
+            new_wrong=("wrong_new","sum"),legacy_wrong=("wrong_legacy","sum"),
+            new_calibration=("calibration","first"),legacy_calibration=("legacy_calibration","first")
+        ).to_csv(out/"paired_comparison.csv",index=False)
     t.to_csv(out/"trials.csv.gz",index=False)
     tests=sites[sites.kind=="area_test"]; frac=info["geometric_area_deg2"]/info["reference_wht_area_deg2"]
     records=[];rng=np.random.default_rng(145)
@@ -404,7 +448,7 @@ def main():
                 for mag,ratio in scenarios:
                     for mu in mus:
                         for k in range(reps):
-                            result=trial(A,B,shift,resid,C,mag,ratio,mu,rg,a.maxmu,wide_prior)
+                            result=trial(A,B,shift,resid,C,mag,ratio,mu,rg,a.maxmu,wide_prior,paired=(a.mode=="compare"))
                             records.append(dict(site=q,kind=kind,candidate_id=row.candidate_id,
                                 band_second=b.band,mag=mag,ratio=ratio,mu=mu,repeat=k,**result))
                 t=pd.DataFrame(records)
