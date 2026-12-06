@@ -127,7 +127,11 @@ class Frame:
             if bb>aa and dd>cc:
                 im[cc-y0:dd-y0,aa-x0:bb-x0]+=m[cc-c:dd-c,aa-a:bb-a]
         valid=p.valid[y0:y1,x0:x1]; er=p.err[y0:y1,x0:x1]
-        yy,xx=np.mgrid[y0:y1,x0:x1]
+        # Local coordinates in the search cutout. Add its origin exactly
+        # once when comparing against the patch-frame search center below.
+        # Using mgrid[y0:y1,x0:x1] here double-counted the origin, rejecting
+        # even bright isolated sources at nonzero offsets.
+        yy,xx=np.indices(im.shape)
         resp=p.response_of(im)
         nms=max(1,int(round(p.s)))
         keep=(resp==maximum_filter(resp,size=2*nms+1))&valid
@@ -359,6 +363,12 @@ def self_test():
         r=trial(a,b,np.zeros(2),np.zeros((8,2)),np.eye(2)*1e-8,22.,.3,50.,rng,100.,(.02,4.))
         assert r["matched"] and r["detected"] and r["q"]>5,r
         assert 60<np.hypot(r["dx_mas"],r["dy_mas"])<140,r
+        # Regression: search cutouts have nonzero origins in all quadrants.
+        # The injected source must be found without relying on the crop origin.
+        for pos in (np.array([-2.1,1.3]),np.array([2.4,-1.6]),np.array([.02,-.03])):
+            injected=a.injected(pos,2.,rng)
+            found=a.candidates(pos,.12,injected)
+            assert len(found)==1 and np.linalg.norm(found[0][0]-pos)<.03,(pos,found)
         # Isolated stationary source must also be associated correctly.
         sky=np.array([.02,-.03]); early=a.injected(sky,2.,rng); late=b.injected(sky,.6,rng)
         ans,reason=associate(a,b,np.zeros(2),sky,early,late,.3,(.02,4.))
