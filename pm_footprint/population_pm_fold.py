@@ -11,7 +11,7 @@ Unknown geometry/registration/calibration and out-of-grid parameters are
 reported as bounds rather than extrapolated.
 """
 from __future__ import annotations
-import argparse,gzip,json
+import argparse,gzip,json,hashlib
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -20,6 +20,7 @@ from scipy.spatial import cKDTree
 from astropy.coordinates import SkyCoord, get_body_barycentric, solar_system_ephemeris
 from astropy.time import Time
 import astropy.units as u
+from src.dave_joint_selection import audit_notebook, self_test as selection_self_test
 
 KEY=["teff_lo","teff_hi","component","model_id"]
 BANDS=["F115W","F150W","F277W","F444W"]
@@ -69,6 +70,9 @@ def export_from_notebook(ns,phase2,out,phase1=None,ndistance=32):
               "FIDUCIAL_HALO_TO_THIN","DEPTH_BIN_MAG","USABLE_AREA_FACTOR","RNG_SEED"]
     missing=[x for x in required if x not in ns]
     if missing:raise ValueError("Final notebook API differs; missing "+str(missing))
+    # An older mosaic notebook has the hybrid cut but omits measured m444<26.2.
+    # Audit semantics, not just an accidental agreement with the scalar count.
+    selection_audit=audit_notebook(ns)
     phase2=Path(phase2);out=Path(out);out.mkdir(parents=True,exist_ok=True)
     phase1=Path(phase1) if phase1 else phase2.parent/"Dave125_PM_revision"
     info=json.loads((phase1/"summary.json").read_text())
@@ -78,8 +82,15 @@ def export_from_notebook(ns,phase2,out,phase1=None,ndistance=32):
     if not {"ra","dec","joint_valid","area_deg2",*["m5_"+b for b in BANDS]}.issubset(dep):
         raise ValueError("Need spatial final depth cells, not marginal depth histograms")
     ref_area=float(zones.area_deg2.sum())
-    if abs(ref_area-.5304)>.002 or abs(float(dave.N.sum())-2.)>.06:
+    if abs(ref_area-.5304)>.0006 or abs(float(dave.N.sum())-2.)>.03:
         raise ValueError("Notebook is not the final Dave baseline (area/count mismatch)")
+    # Rounded manuscript bin values, rather than fitting the total alone.
+    for lo,hi,n in [(300,450,.69),(450,600,1.06),(600,750,.22)]:
+        x=dave.loc[(dave.teff_lo==lo)&(dave.teff_hi==hi),"N"]
+        if len(x)!=1 or abs(float(x.iloc[0])-n)>.015:
+            raise ValueError(f"Final Dave bin mismatch: {lo}-{hi} K, expected approximately {n}")
+    if not np.isfinite(dave.N).all() or dave.duplicated(["teff_lo","teff_hi"]).any():
+        raise ValueError("Invalid reference Dave table")
     if not bool((dep.area_deg2>0).all()):raise ValueError("Invalid depth-cell areas")
     cosdec=np.cos(np.deg2rad(2.2))
     coords=lambda ra,dec:np.c_[np.asarray(ra)*cosdec,np.asarray(dec)]*3600
@@ -87,6 +98,10 @@ def export_from_notebook(ns,phase2,out,phase1=None,ndistance=32):
     spacing=np.sqrt(float(np.median(dep.area_deg2)))*3600
     if np.any(dist>2*spacing):
         raise ValueError("Depth cells do not spatially match held-out sites; inspect WCS")
+    # The nearest-cell lookup is meaningful for a regular spatial depth map,
+    # NOT a magnitude-only histogram or a catalog of selected source positions.
+    if not np.allclose(dep.area_deg2, np.median(dep.area_deg2), rtol=.02, atol=0):
+        raise ValueError("Need regular equal-area depth cells with spatial registration")
     local=dep.iloc[ix].reset_index(drop=True).copy()
     local["site"]=sites.site.to_numpy()
     local["match_sep_arcsec"]=dist
@@ -98,6 +113,7 @@ def export_from_notebook(ns,phase2,out,phase1=None,ndistance=32):
     local[dc]=np.round(local[dc]/ns["DEPTH_BIN_MAG"])*ns["DEPTH_BIN_MAG"]
     site_area=info["geometric_area_deg2"]/len(sites)*ns["USABLE_AREA_FACTOR"]
     d=np.asarray(ns["DISTANCE_GRID"],float); dw=trapweights(d)
+    if not np.isfinite(d).all() or np.any(d<=0):raise ValueError("Invalid positive distance grid")
     base=[]; models=[]; nrows=0; omitted=0.
     # Build and validate full-field baseline first; no output nodes from an
     # obsolete notebook. Atmospheric models keep their original IDs/order.
@@ -114,7 +130,18 @@ def export_from_notebook(ns,phase2,out,phase1=None,ndistance=32):
                 raise ValueError("Need same Elf Owl grid extended to F356W/F410M")
             for k,(_,m) in enumerate(atm.iterrows()):
                 key=dict(teff_lo=float(t.teff_lo),teff_hi=float(t.teff_hi),component=comp,model_id=k)
+                # The catalog fixture has m444=31.4-2.5log10(f444_nJy)
+                # for all 125 sources. Use matching corrected total model fluxes.
+                # Do not silently fold a raw finite-aperture prediction.
+                test_d=np.array([10.,100.])
+                actual=ns["model_fluxes_ujy"](m,test_d)
+                for band in BANDS:
+                    expected=10**((23.9-25.)/2.5)*float(m["f_"+band])*(float(m["Radius_pc"])/test_d)**2
+                    if not np.allclose(actual[band],expected,rtol=1e-5,atol=0):
+                        raise ValueError("Model flux convention is not corrected catalog total uJy: "+band+
+                                         ". Audit original notebook aperture treatment before folding.")
                 nphot=ns["count_one_model_component"](m,rho[comp],comp,h,zones,"dave")
+                if not np.isfinite(nphot) or nphot<0:raise ValueError("Invalid baseline model count")
                 base.append(dict(**key,N_phot=float(nphot)))
                 models.append((key,m,h,rho[comp]))
     full=pd.DataFrame(base)
@@ -162,6 +189,10 @@ def export_from_notebook(ns,phase2,out,phase1=None,ndistance=32):
          status="BASELINE_REPRODUCED",photometric_area_deg2=ref_area,
          photometric_count=float(check.N_phot_p50.sum()),paper_table_count=float(dave.N.sum()),
          seed=int(ns["RNG_SEED"]),ndistance=ndistance,nodes=nrows,
+         selection_audit=selection_audit,
+         baseline_bin_checks={"300-450":.69,"450-600":1.06,"600-750":.22},
+         source_convention="Zhen-Kai corrected catalog total flux and joint measured magnitude cut",
+         photometric_models_sha256=hashlib.sha256((out/"photometric_models.csv").read_bytes()).hexdigest(),
          omitted_weight_sum_all_models=omitted,geom_area_deg2=info["geometric_area_deg2"],
          notes=["Same notebook photometric probabilities, component densities, grid rows and full-field integration.",
                 "Spatial depth sampled at held-out geometry sites; no global area-factor shortcut.",
@@ -211,6 +242,10 @@ def run(pop,gridrun,phase2,out,nvel=32,velocity_scale=1.,seed=20261206):
     pop=Path(pop);gridrun=Path(gridrun);phase2=Path(phase2);out=Path(out);out.mkdir(parents=True,exist_ok=True)
     manifest=json.loads((pop/"population_manifest.json").read_text())
     if manifest["status"]!="BASELINE_REPRODUCED":raise ValueError("Photometric baseline not validated")
+    if "selection_audit" not in manifest or manifest["selection_audit"]["max_abs_probability_difference"]>.005:
+        raise ValueError("Re-export after exact joint selection audit; legacy manifests are not accepted")
+    if manifest.get("photometric_models_sha256")!=hashlib.sha256((pop/"photometric_models.csv").read_bytes()).hexdigest():
+        raise ValueError("Photometric model weights differ from validated export")
     summary=json.loads((gridrun/"summary.json").read_text())
     if summary["mode"]!="grid":raise ValueError("Require extended grid run")
     base=pd.read_csv(pop/"photometric_models.csv")
@@ -291,6 +326,7 @@ def run(pop,gridrun,phase2,out,nvel=32,velocity_scale=1.,seed=20261206):
     say(json.dumps(report,indent=2))
 
 def self_test():
+    selection_self_test()
     d=np.array([1.,2.,4.]);assert np.isclose(trapweights(d).sum(),3)
     e,n=basis(.3,.7);assert abs(e@n)<1e-12 and np.isclose(e@e,1) and np.isclose(n@n,1)
     g=pd.DataFrame([dict(band_second="F356W",mag=m,ratio=r,mu=mu,
