@@ -49,10 +49,16 @@ def joint_selection(fluxes, sigmas, units="uJy"):
     # Positive F277W: split the integral at the exact threshold kink.
     turn=np.minimum(2.,min444/slope)
     constant=interval_probability(-a,turn-a)*ndtr(b-min444)
-    h=(2.-turn)/2.
-    x=turn[...,None]+h[...,None]*(_X+1.)
-    variable=h*np.sum(_W*np.exp(-.5*(x-a[...,None])**2)/
-                       np.sqrt(2*np.pi)*ndtr(b[...,None]-slope[...,None]*x),axis=-1)
+    # Split around the Gaussian survival-function transition as well. Without
+    # this, a very steep ratio threshold can be missed by fixed quadrature.
+    bounds=[turn,np.clip((b-9.)/slope,turn,2.),
+            np.clip((b+9.)/slope,turn,2.),np.full_like(turn,2.)]
+    variable=np.zeros_like(turn)
+    for left,right in zip(bounds[:-1],bounds[1:]):
+        h=(right-left)/2.
+        x=left[...,None]+h[...,None]*(_X+1.)
+        variable+=h*np.sum(_W*np.exp(-.5*(x-a[...,None])**2)/
+                            np.sqrt(2*np.pi)*ndtr(b[...,None]-slope[...,None]*x),axis=-1)
     p=ndtr(2.-f115/s115)*ndtr(2.-f150/s150)*(negative+constant+variable)
     return np.clip(p,0.,1.)
 
