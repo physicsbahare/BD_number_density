@@ -19,6 +19,81 @@ F410=[f"jw06434303001_06201_{i:05d}_nrcalong_cal.fits" for i in range(1,5)]
 
 def save(d,p):
     p.write_text(json.dumps(d,indent=2,default=lambda v: v.item() if isinstance(v,np.generic) else str(v)))
+def inject_check(repo,exposures,m,c,result,out,n):
+    """Reuse loaded CALs and exactly the observed DQ-aware estimator.
+    Moving truth is the predeclared i2d vector, not a fitted optimum.
+    Recovered motion vectors are descriptive; no Gaussian-tail claim.
+    """
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
+    from pm86 import measurement,astrometry
+    from defensible.exhaustive_pm import measure_exposure_dq_aware
+    import real_cal_injection_pilot as pilot
+    pilot.measure_exposure_recentered=measure_exposure_dq_aware
+    def register(meas,ctrl):
+        usable=meas[meas.astrometrically_usable.eq(True)]
+        return astrometry.register_exposures(usable,ctrl[ctrl.filename.isin(usable.filename)])
+    pilot.register_exposures=register
+    exposures=[e for e in exposures if e.filename in set(m.filename)]
+    if {e.epoch_label for e in exposures}!={"early","late"}:
+        raise ValueError("No usable two-epoch exposure set")
+    pmap={};fmap={};cmap={};meta={};templates={}
+    for e in exposures:
+        cmap[e.filename]=c[c.filename.eq(e.filename)]
+        try:
+            p,info=pilot.psf_from_controls(e,cmap[e.filename])
+            pmap[e.filename]=p;templates.setdefault(e.filter_name,(p,e.filename))
+            meta[e.filename]=dict(psf=info,origin=e.filename)
+        except Exception:
+            meta[e.filename]={}
+    for e in exposures:
+        if e.filename not in pmap:
+            if e.filter_name not in templates:raise ValueError("No empirical PSF "+e.filter_name)
+            p,origin=templates[e.filter_name];pmap[e.filename]=p;meta[e.filename]["origin"]=origin
+        obs=m[m.filename.eq(e.filename)].iloc[0]
+        _,bad=measurement.masks(e.sci,e.err,e.dq)
+        ap,_,_,_=measurement.aperture_measure(e.sci,e.err,bad,float(obs.x_2dg),float(obs.y_2dg))
+        Y,X=np.indices(pmap[e.filename].shape);frac=float(pmap[e.filename][np.hypot(X-7,Y-7)<=3].sum())
+        if not np.isfinite(ap) or ap<=0 or frac<.4:raise ValueError("Unusable aperture flux/PSF "+e.filename)
+        fmap[e.filename]=float(ap/frac)
+        meta[e.filename].update(aperture_flux=float(ap),aperture_fraction=frac,injection_flux=fmap[e.filename])
+    save(meta,out/"injection_psf_flux.json")
+    rng=np.random.default_rng(423357);ref=next(e for e in exposures if e.epoch_label=="early")
+    centers=[];rejected={}
+    for _ in range(max(2500,250*n)):
+        x=rng.uniform(13,ref.sci.shape[1]-14);y=rng.uniform(13,ref.sci.shape[0]-14)
+        ra,dec=map(float,ref.gwcs(x+ref.x0,y+ref.y0))
+        if not np.isfinite([ra,dec]).all():continue
+        if not pilot.clean_site(exposures,cmap,ra,dec,rejected):continue
+        sky=SkyCoord(ra*u.deg,dec*u.deg)
+        if any(sky.separation(v).arcsec<.7 for v in centers):continue
+        centers.append(sky)
+        if len(centers)>=n:break
+    save(dict(requested=n,accepted=len(centers),rejected=rejected),out/"injection_site_selection.json")
+    if len(centers)<5:raise ValueError("Fewer than five clean injection sites")
+    rows=[]
+    for k,sky in enumerate(centers):
+        for moving in (False,True):
+            vec,flag=pilot.measure_fake(exposures,pmap,fmap,sky,DISCOVERY,moving,ref.mjd)
+            rows.append(dict(trial=k,moving=moving,ra=sky.ra.deg,dec=sky.dec.deg,mu_east=vec[0],mu_north=vec[1],status=flag))
+        pd.DataFrame(rows).to_csv(out/"injection_trials.csv",index=False)
+        if (k+1)%10==0:print("423357 CAL injection pairs",k+1,len(centers),flush=True)
+    t=pd.DataFrame(rows);z={}
+    observed=np.array([result["mu_alpha_cosdec_masyr"],result["mu_delta_masyr"]])
+    for move in (False,True):
+        q=t[t.moving.eq(move)];v=q[["mu_east","mu_north"]].to_numpy(float)
+        valid=np.isfinite(v).all(axis=1);vv=v[valid];amps=np.linalg.norm(vv,axis=1)
+        z["moving" if move else "stationary"]=dict(n=len(q),n_measured=int(valid.sum()),
+            median_vector=np.median(vv,axis=0).tolist() if len(vv) else None,
+            n_amplitude_ge_observed=int((amps>=np.linalg.norm(observed)).sum()),
+            n_within_10_masyr_of_injected=int((np.linalg.norm(vv-(DISCOVERY if move else 0),axis=1)<=10).sum()),
+            n_positive_projection=int((vv@DISCOVERY>0).sum()))
+    save(dict(status="CONDITIONAL_CAL_INJECTION_DIAGNOSTIC",observed=observed.tolist(),injected=DISCOVERY.tolist(),results=z,
+       notes=["Empirical compact field PSFs, not target-color PSFs.",
+              "Vector recovery, not a guaranteed correct source match. Blank sites selected within common cutout overlap.",
+              "Null exceedance is a descriptive finite-sample count; no calibrated Gaussian significance.",
+              "Injection and actual target use the same DQ-aware centroid and registration estimator."]),out/"injection_summary.json")
+
 def main(a):
     repo=a.repo.resolve();out=a.out.resolve();out.mkdir(parents=True,exist_ok=True)
     if subprocess.check_output(["git","-C",str(repo),"rev-parse","HEAD"],text=True).strip()!=PIN:
@@ -46,7 +121,7 @@ def main(a):
     archive._open_remote_cal=local_first
     inventory=pd.read_csv(a.inventory)
     if "candidate_id" in inventory and set(inventory.candidate_id)!={CID}:raise ValueError("Wrong inventory")
-    cache={};attempts=[]
+    cache={};ex_cache={};attempts=[]
     for band in ("F444W","F356W","F410M"):
         dest=out/band;dest.mkdir(exist_ok=True)
         try:
@@ -57,6 +132,7 @@ def main(a):
                 if not (np.isclose(r.t_min.iloc[0],t0,atol=1e-5,rtol=0) and np.isclose(r.t_max.iloc[0],t1,atol=1e-5,rtol=0)):
                     raise ValueError("Discovery metadata time mismatch")
                 products=archive._get_products_with_retry(r)
+                if len(products):products=products[products.productFilename.str.contains(r"_nrc[ab]long_cal\.fits$",regex=True,na=False)].drop_duplicates("productFilename")
             else:
                 t0,t1=60773.707889,60773.734607
                 products=pd.DataFrame(dict(productFilename=F410,dataURI=["mast:JWST/product/"+f for f in F410],productType="SCIENCE"))
@@ -89,7 +165,7 @@ def main(a):
                 print(band,e.filename,row.get("astrometrically_usable"),flush=True)
             m=pd.DataFrame(rows);c=pd.concat(controls,ignore_index=True) if controls else pd.DataFrame()
             m.to_csv(dest/"measurements.csv",index=False);c.to_csv(dest/"controls.csv",index=False)
-            cache[band]=(m,c)
+            cache[band]=(m,c);ex_cache[band]=ex
             attempts.append(dict(band=band,n_products=len(products),n_covering=len(ex),n_usable=int(m.astrometrically_usable.eq(True).sum()) if len(m) else 0,status="MEASURED"))
         except Exception as exc:
             attempts.append(dict(band=band,status="UNKNOWN",reason=repr(exc)))
@@ -151,6 +227,11 @@ def main(a):
                     z["control_offset_median_mas"]=float(np.median(np.hypot(d.east_mas,d.north_mas)))
                     z["control_offset_p95_mas"]=float(np.quantile(np.hypot(d.east_mas,d.north_mas),.95))
             results.append(z)
+            if band=="F356W" and a.trials>0 and result.get("pm_status")=="PM_MEASURED":
+                try:
+                    inject_check(repo,ex_cache["F444W"]+ex_cache[band],reg,c,result,dest,a.trials)
+                except Exception:
+                    (dest/"injection_error.txt").write_text(traceback.format_exc())
         except Exception as exc:
             results.append(dict(band=band,pm_status="UNKNOWN",reason=repr(exc)))
             (dest/"error.txt").write_text(traceback.format_exc())
@@ -168,4 +249,5 @@ if __name__=="__main__":
     p.add_argument("--inventory",type=Path,required=True)
     p.add_argument("--root",type=Path,default=Path("/mnt/E_202/JWST"))
     p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--trials",type=int,default=100)
     main(p.parse_args())
