@@ -242,12 +242,22 @@ def run(pop,gridrun,phase2,out,nvel=32,velocity_scale=1.,seed=20261206):
     pop=Path(pop);gridrun=Path(gridrun);phase2=Path(phase2);out=Path(out);out.mkdir(parents=True,exist_ok=True)
     manifest=json.loads((pop/"population_manifest.json").read_text())
     if manifest["status"]!="BASELINE_REPRODUCED":raise ValueError("Photometric baseline not validated")
-    if "selection_audit" not in manifest or manifest["selection_audit"]["max_abs_probability_difference"]>.005:
+    if manifest.get("source_type")=="EXACT_DAVE26P2_NOTEBOOK":
+        if (manifest.get("notebook_sha256")!="0b6af1d124853a8fd040ce4ce41008373f9ee7c3a2b18c3c13217068af6d5631"
+            or manifest.get("zones_sha256")!="b4ac66d6c64a511508460caf3ba625a04f7e011514a130332a354b21c2401b2b"
+            or manifest.get("spatial_histogram_exact") is not True
+            or abs(manifest.get("photometric_count",0)-2.0028)>.0001
+            or abs(manifest.get("regression_26p5",0)-2.676507)>.0001
+            or manifest.get("selection_audit",{}).get("max_abs_count_difference",np.inf)>.002):
+            raise ValueError("Exact Dave notebook export did not pass provenance and numerical gates")
+    elif "selection_audit" not in manifest or manifest["selection_audit"]["max_abs_probability_difference"]>.005:
         raise ValueError("Re-export after exact joint selection audit; legacy manifests are not accepted")
     if manifest.get("photometric_models_sha256")!=hashlib.sha256((pop/"photometric_models.csv").read_bytes()).hexdigest():
         raise ValueError("Photometric model weights differ from validated export")
     summary=json.loads((gridrun/"summary.json").read_text())
     if summary["mode"]!="grid":raise ValueError("Require extended grid run")
+    if manifest.get("source_type")=="EXACT_DAVE26P2_NOTEBOOK" and summary.get("status")!="QA_SCREENED_CONDITIONAL_GRID":
+        raise ValueError("Require the held-out QA-screened Stage 4 grid")
     base=pd.read_csv(pop/"photometric_models.csv")
     if base.duplicated(KEY).any() or (base.N_phot<0).any():raise ValueError("Invalid baseline models")
     sites=pd.read_csv(phase2/"site_audit.csv").query("kind=='area_test'").set_index("site")
