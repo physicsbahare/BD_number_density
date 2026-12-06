@@ -151,6 +151,49 @@ def stamp(h,w,ra,dec):
     z=np.asarray(h.section[iy-30:iy+31,ix-30:ix+31],float)
     if z.shape!=(61,61):raise ValueError("Unexpected cutout")
     return z,float(x)-ix,float(y)-iy
+def aligned_weight(h,w,wh,ww,ra,dec):
+    """Sample the WHT mask at each SCI pixel center via the two WCSs.
+    Nearest neighbor preserves mask validity; no SCI resampling.
+    Read only the required small rectangular FITS section.
+    """
+    x,y=w.all_world2pix(float(ra),float(dec),0)
+    ix,iy=int(round(float(x))),int(round(float(y)))
+    yy,xx=np.mgrid[iy-30:iy+31,ix-30:ix+31]
+    lon,lat=w.all_pix2world(xx,yy,0)
+    u,v=ww.all_world2pix(lon,lat,0)
+    if not np.isfinite(u).all() or not np.isfinite(v).all():
+        raise ValueError("Nonfinite SCI-to-WHT mapping")
+    delta=np.hypot(u-xx,v-yy)
+    ui,vi=np.rint(u).astype(int),np.rint(v).astype(int)
+    x0,x1=int(ui.min()),int(ui.max())+1
+    y0,y1=int(vi.min()),int(vi.max())+1
+    if min(x0,y0)<0 or x1>wh.shape[1] or y1>wh.shape[0]:
+        raise ValueError("WHT mapping outside image")
+    if x1-x0>125 or y1-y0>125:raise ValueError("Unexpected WHT local distortion")
+    patch=np.asarray(wh.section[y0:y1,x0:x1],float)
+    wt=patch[vi-y0,ui-x0]
+    return wt,dict(wht_dx_center_pix=float(u[30,30]-xx[30,30]),
+        wht_dy_center_pix=float(v[30,30]-yy[30,30]),
+        wht_offset_max_pix=float(delta.max()),
+        wht_remapped_fraction=float(((ui!=xx)|(vi!=yy)).mean()),
+        wht_valid_fraction=float((np.isfinite(wt)&(wt>0)).mean()))
+
+def self_test():
+    from astropy.wcs import WCS
+    w=WCS(naxis=2);w.wcs.crpix=[101.,101.];w.wcs.crval=[150.,2.]
+    w.wcs.cdelt=[-.03/3600,.03/3600];w.wcs.ctype=["RA---TAN","DEC--TAN"]
+    ww=w.deepcopy();ww.wcs.crpix += [1.2,-.2]
+    yy,xx=np.indices((201,201))
+    h=fits.PrimaryHDU((1000*yy+xx).astype(float))
+    wt,info=aligned_weight(h,w,h,ww,150.,2.)
+    assert wt.shape==(61,61) and np.array_equal(wt,h.data[70:131,71:132])
+    assert np.isclose(info["wht_dx_center_pix"],1.2,atol=1e-5)
+    assert np.isclose(info["wht_dy_center_pix"],-.2,atol=1e-5)
+    assert info["wht_remapped_fraction"]==1.
+    wt,info=aligned_weight(h,w,h,w,150.,2.)
+    assert np.array_equal(wt,h.data[70:131,70:131])
+    print("SCI-to-WHT mapping self-test passed",flush=True)
+
 def run(a):
     a.out.mkdir(parents=True,exist_ok=True)
     cat=pd.read_csv(p1.HERE/"results/v13_epoch_candidate_photometry_fixture_20261031.csv")
@@ -173,10 +216,10 @@ def run(a):
     side.to_csv(a.out/"original_sextractor_125.csv",index=False)
     joined=cat.merge(side,on="candidate_id",how="left",validate="one_to_one",suffixes=("_v13","_sex"))
     # Prior fixed morphology lines are diagnostics, not automatic cuts.
-    if {"F048_over_F032","MAG_AUTO","CLASS_STAR","FWHM_arcsec"}.issubset(joined.columns):
+    if {"concentration_048_032","MAG_AUTO","CLASS_STAR","FWHM_arcsec"}.issubset(joined.columns):
         m=pd.to_numeric(joined.MAG_AUTO,errors="coerce")
         eligible=joined.match_status.eq("unique")&m.notna()
-        for col,val in [("apratio",pd.to_numeric(joined.F048_over_F032,errors="coerce")),
+        for col,val in [("apratio",pd.to_numeric(joined.concentration_048_032,errors="coerce")),
                          ("classstar",pd.to_numeric(joined.CLASS_STAR,errors="coerce")),
                          ("fwhm",pd.to_numeric(joined.FWHM_arcsec,errors="coerce"))]:
             bound={"apratio":1.2858033618,"classstar":-.03*(m-26)+.7710379042,"fwhm":.018*(m-26)+.2376833935}[col]
@@ -207,8 +250,8 @@ def run(a):
             entry=dict(candidate_id=int(row.candidate_id),mag_F444W=row.mag_F444W)
             try:
                 im,dx,dy=stamp(h,w,row.ra_deg,row.dec_deg)
-                wt,wx,wy=stamp(wh,ww,row.ra_deg,row.dec_deg)
-                if max(abs(dx-wx),abs(dy-wy))>.01:raise ValueError("SCI/WHT subpixel grid mismatch")
+                wt,alignment=aligned_weight(h,w,wh,ww,row.ra_deg,row.dec_deg)
+                entry.update(alignment)
                 im=np.where(np.isfinite(wt)&(wt>0),im,np.nan)
                 stats,panel=fit_one(im,crop,dx,dy);entry.update(stats)
                 if panel is not None:
@@ -253,7 +296,8 @@ def run(a):
         spike_better_count=int(d.get("spike_beats_psf",pd.Series(dtype=bool)).eq(True).sum()),
         notes=["All original IDs retained. Unmatched is not equivalent to artifact.",
         "PSF/spike residual comparison is descriptive, not calibrated classification; correlated noise and blends matter.",
-        "No new morphology cuts, no source removal. Reuse frozen SExtractor and PSFEx; prior lines only diagnostics."])
+        "No new morphology cuts, no source removal. Reuse frozen SExtractor and PSFEx; prior lines only diagnostics.",
+        "WHT validity mask mapped to native SCI pixel centers via both WCSs, nearest-neighbor only; no SCI resampling."])
     (a.out/"summary.json").write_text(json.dumps(report,indent=2))
     print(json.dumps(report,indent=2),flush=True)
 if __name__=="__main__":
@@ -261,4 +305,7 @@ if __name__=="__main__":
     p.add_argument("--root",type=Path,default=ROOT);p.add_argument("--sidecar",type=Path,default=SIDE)
     p.add_argument("--psf",type=Path,default=None,help="Explicit PSF file; defaults to original BD Step 02C path under --root")
     p.add_argument("--out",type=Path,default=Path.home()/"Dave125_morphology_audit")
-    run(p.parse_args())
+    p.add_argument("--self-test",action="store_true")
+    a=p.parse_args()
+    self_test()
+    if not a.self_test:run(a)
