@@ -100,9 +100,13 @@ def main(a):
         row=roster[roster.candidate_id.astype(int)==cid].iloc[0];ra=float(row.ra_deg);dec=float(row.dec_deg)
         results=[];epoch_rows=[];pairplan=[];groups={};measured={}
         try:
-            inv=archive.query_candidate_inventory(cid,ra,dec)
+            try:
+                inv=archive.query_candidate_inventory(cid,ra,dec)
+                if inv.empty:raise ValueError("Archive returned empty; coverage unknown")
+            except Exception:
+                (dest/"archive_query_error.txt").write_text(traceback.format_exc())
+                inv=pd.DataFrame(columns=["obs_collection","instrument_name","filter_norm","t_min","t_max","obs_id"])
             inv.to_csv(dest/"archive_inventory.csv",index=False)
-            if inv.empty:raise ValueError("Archive query returned no observations; coverage unknown")
             q=inv[(inv.obs_collection.astype(str).str.upper()=="JWST")&
                   (inv.instrument_name.astype(str).str.upper()=="NIRCAM/IMAGE")&
                   (inv.filter_norm.isin(RED))].copy()
@@ -121,6 +125,17 @@ def main(a):
                     if len(r):
                         need(np.allclose(r.t_min_numeric,t0,atol=1e-5,rtol=0) and np.allclose(r.t_max_numeric,t1,atol=1e-5,rtol=0),"Discovery date mismatch")
                     groups["DISC_"+b]=dict(band=b,t0=t0,t1=t1,rows=r)
+                    # If archive metadata query failed, the previous targeted
+                    # run's predeclared exact-band product list is reusable.
+                    if r.empty:
+                        for base in (Path.home()/"Dave125_final_evidence/candidate_423357",a.root/"Dave125_PM_final_validation/cal_validation/candidate_423357"):
+                            p=base/b/"products.csv"
+                            if not p.is_file():continue
+                            old=pd.read_csv(p)
+                            if len(old) and {"productFilename","dataURI"}<=set(old):
+                                groups["DISC_"+b]["products"]=old
+                                groups["DISC_"+b]["products_origin"]=str(p)
+                                break
                 fn=[f"jw06434303001_06201_{i:05d}_nrcalong_cal.fits" for i in range(1,5)]
                 groups["DISC_F410M"]=dict(band="F410M",t0=60773.707889,t1=60773.734607,
                     products=pd.DataFrame(dict(productFilename=fn,dataURI=["mast:JWST/product/"+f for f in fn],productType="SCIENCE")))
@@ -150,7 +165,7 @@ def main(a):
                     products=products[products.productFilename.str.contains(r"_nrc[ab]long_cal\.fits$",regex=True,na=False)].drop_duplicates("productFilename").copy()
                     products["local_file_count"]=products.productFilename.map(lambda f:len(index.get(f,[])))
                     products.to_csv(d/"products.csv",index=False)
-                    er.update(n_products=len(products),n_local_products=int(products.local_file_count.gt(0).sum()))
+                    er.update(n_products=len(products),n_local_products=int(products.local_file_count.gt(0).sum()),products_origin=g.get("products_origin","FIXED_SUPPORT_LIST" if "products" in g else "MAST_PRODUCT_QUERY"))
                     if products.empty:raise ValueError("No long-channel CAL products")
                     ex,au=_load_all_covering(cid,ra,dec,"early",b,products)
                     csv(d/"coverage.csv",au)
@@ -241,10 +256,10 @@ def main(a):
         best=primary if primary and primary.get("pm_status")=="PM_MEASURED" else ranked[0] if ranked else None
         zeros=[r for r in m if r.get("classification")=="CONSISTENT_WITH_ZERO"]
         conflict=bool(best and any(not compatible(best,x) for x in m if x is not best))
-        incomplete=any(e.get("n_product_errors",0)>0 or e["status"]=="EPOCH_UNKNOWN" for e in epoch_rows) or (dest/"candidate_error.txt").exists()
+        incomplete=any(e.get("n_product_errors",0)>0 or e["status"]=="EPOCH_UNKNOWN" for e in epoch_rows) or (dest/"candidate_error.txt").exists() or (dest/"archive_query_error.txt").exists()
         if cid==423357:
             status="DISCOVERY_CAL_NOMINAL_LEAD_REVIEW" if primary and primary.get("robust_nominal_lead") and primary.get("same_direction_as_i2d") else "DISCOVERY_NOT_YET_CONFIRMED"
-        elif robust:status="ROBUST_NOMINAL_MOTION_LEAD_REVIEW"
+        elif robust and not conflict:status="ROBUST_NOMINAL_MOTION_LEAD_REVIEW"
         elif leads or conflict or any(x.get("classification")!="CONSISTENT_WITH_ZERO" for x in m):status="AMBIGUOUS_MOTION_OR_SYSTEMATICS"
         elif zeros:status="CONSISTENT_WITH_ZERO_IN_MEASURED_PAIRS"
         elif not pairplan:status="NO_PLANNED_RED_PAIR_OR_ARCHIVE_UNKNOWN"
