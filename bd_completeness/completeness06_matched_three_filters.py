@@ -339,6 +339,36 @@ def main(a):
         finally:
             if own:p.unlink(missing_ok=True)
         rec["available_patches"]=sum((q,k) in cache for q in needed[k]);pa.append(rec);pd.DataFrame(pa).to_csv(a.out/"product_audit.csv",index=False);say(rec)
+    # Recover additional genuine Gaia stellar controls from exact cached
+    # cutouts without fetching full products just to build a PSF.
+    if gaia is not None:
+        raw,quality=gaia
+        for k in needed:
+            rr=rows[k];mjd=(rr["t0"]+rr["t1"])/2
+            gr,gd=propagated(quality,mjd);ar,ad=propagated(raw,mjd)
+            cos=np.cos(np.deg2rad(np.median(gd)))
+            nearest=cKDTree(np.c_[ar*cos*3600,ad*3600]).query(np.c_[gr*cos*3600,gd*3600],k=2)[0][:,1]
+            already={x["source_id"] for x in stars.get(k,[])}
+            for q in sorted(needed[k]):
+                f=cache.get((q,k))
+                if f is None:continue
+                east=(gr-ra[q])*np.cos(np.deg2rad(dec[q]))*3600;north=(gd-dec[q])*3600
+                near=np.flatnonzero((np.hypot(east,north)<13)&(nearest>1.2))
+                if not len(near):continue
+                try:
+                    with np.load(f,allow_pickle=False) as z:
+                        need(str(z["band"])==rr["band"] and abs(float(z["mjd"])-mjd)<.1,"Gaia cache metadata mismatch")
+                        for ii in near:
+                            sid=str(quality.source_id.iloc[ii])
+                            if sid in already:continue
+                            xy=z["center"]+z["J"]@np.array([east[ii],north[ii]])
+                            st=star_stamp(z["im"],z["err"],z["valid"].astype(bool),*xy,float(z["pix"]))
+                            if st is not None:
+                                st.update(source_id=sid,obs_id=rr["obs_id"],band=rr["band"])
+                                stars.setdefault(k,[]).append(st);already.add(sid)
+                except Exception as e:say("GAIA_PATCH_UNKNOWN "+str(f)+" "+repr(e))
+    # Record even products without available stars.
+    for k in needed:stars.setdefault(k,[])
     profiles=build_profiles(stars,rows,a.out)
     say(f"Validated hybrid product PSFs: {len(profiles)} / {len(needed)}; remaining products use explicit EE proxy.")
     # Process one site at a time; common reference frame object across bands.
@@ -415,6 +445,27 @@ def main(a):
             for (sid,mu),v in wide.groupby(level=["scenario","mu"]):
                 for b in bands:common.append(dict(comparison="+".join(bands),band_second=b,scenario=sid,mu=mu,metric=met,n_trials=len(v),n_sites=v.index.get_level_values("site").nunique(),fraction=float(v[b].astype(float).mean())))
     pd.DataFrame(common,columns=["comparison","band_second","scenario","mu","metric","n_trials","n_sites","fraction"]).to_csv(a.out/"matched_common_support.csv",index=False)
+    # All 272 area sites, including the calibration sites, for explicitly
+    # descriptive nominal recovery, never used as held-out validation.
+    # The six targeted candidates have their own source-specific spectra.
+    allarea=t[t.kind.isin(["area_train","area_test"])]
+    allbase=sites[sites.kind.isin(["area_train","area_test"])].site.to_numpy(int)
+    descriptive=[]
+    for b in BANDS:
+        no=set(P[(P.band_second==b)&(P.geometry_status!="PAIR_PLANNED")].site)
+        for (sid,mu),g in allarea[allarea.band_second==b].groupby(["scenario","mu"]):
+            for met in ("det_ref","det_second","det_both","matched","nominal_hit"):
+                v=g.groupby("site")[met].mean().reindex(allbase).to_numpy(float)
+                v[np.isin(allbase,list(no))]=0;miss=~np.isfinite(v)
+                descriptive.append(dict(band_second=b,scenario=sid,mu=mu,metric=met,n_sites=len(allbase),n_unknown=int(miss.sum()),lower=float(np.nan_to_num(v,nan=0).mean()),upper=float(np.where(miss,1,v).mean())))
+    pd.DataFrame(descriptive).to_csv(a.out/"all272_descriptive_recovery.csv",index=False)
+    cdesc=[]
+    for bands in (*combinations(BANDS,2),BANDS):
+        for met in ("det_both","matched","nominal_hit"):
+            wide=allarea.pivot(index=["site","scenario","mu","repeat"],columns="band_second",values=met).reindex(columns=list(bands)).dropna()
+            for (sid,mu),v in wide.groupby(level=["scenario","mu"]):
+                for b in bands:cdesc.append(dict(comparison="+".join(bands),band_second=b,scenario=sid,mu=mu,metric=met,n_trials=len(v),n_sites=v.index.get_level_values("site").nunique(),fraction=float(v[b].astype(float).mean())))
+    pd.DataFrame(cdesc,columns=["comparison","band_second","scenario","mu","metric","n_trials","n_sites","fraction"]).to_csv(a.out/"all272_matched_descriptive.csv",index=False)
     # Union over the same injected source, including missing/QA states as
     # lower/upper bounds; no addition of overlapping filter percentages.
     union=[]
