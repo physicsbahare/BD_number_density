@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
 from astropy.io import fits
+from astropy.wcs import WCS
 from astropy.wcs.utils import proj_plane_pixel_scales
 from pm_footprint import local_pm_sensitivity as p1
 from pm_footprint import refine_pm_recovery as s3
@@ -58,6 +59,38 @@ def wcs_match(w,other,shape):
     xx=np.array([0,nx-1,0,nx-1,(nx-1)/2]);yy=np.array([0,0,ny-1,ny-1,(ny-1)/2])
     rr,dd=w.all_pix2world(xx,yy,0);u,v=other.all_world2pix(rr,dd,0,quiet=True)
     return np.isfinite(u+v).all() and np.max(np.hypot(u-xx,v-yy))<.2
+# Fingerprints of the reviewed private 01C2 output; no source IDs published.
+WCS_AUDIT_HASHES={
+    "summary.json":"60f7ebf396cc4786ceb5331714c8f2ff1d0a7575236e6f19e351157ddf9c8380",
+    "headers.json":"bb21a2b25d2752980220d5b98b74330c35ec082414842efd14efd54b1d14b31f",
+    "source_checks_PRIVATE.csv":"8ee85699ac1fb11fb15360628db4e22e4050c3da9219404dd22e3decf12e0052",
+    "mapping_offsets_PRIVATE.csv":"6d5777774991f8db8517838c6fc2113a8ae219580b6214cc5ddba3f11dc19679",
+    "site_hypothesis_summary.csv":"4604728c29cfa51f5f33d9e0fbc76ab297cc4753fefaece8c12ed240bcc8872c",
+}
+def load_wcs_audit(folder):
+    need(folder is not None,"Reviewed 01C2 audit directory is required")
+    for name,sha in WCS_AUDIT_HASHES.items():
+        need(digest(folder/name)==sha,"WCS audit fingerprint mismatch: "+name)
+    a=json.loads((folder/"summary.json").read_text())
+    need(a["status"]=="AUDIT_COMPLETE","Invalid WCS audit")
+    records={h["filter"]:h for h in json.loads((folder/"headers.json").read_text())}
+    need(set(records)==set(BANDS),"Incomplete WCS headers")
+    return records
+def verify_science_wcs(path,sc,w,record):
+    need(str(path.resolve())==str(Path(record["path"]).resolve()),"Science path differs from reviewed audit")
+    need(path.stat().st_size==record["file_bytes"] and list(sc.shape)==record["shape"],"Science size or shape differs from reviewed audit")
+    old=WCS(fits.Header.fromstring(record["wcs"],sep="\n"),relax=True).celestial
+    need(wcs_match(old,w,sc.shape),"Science WCS changed since reviewed audit")
+def corrected_wcs(native,reference,shape,band):
+    # Correct only the empirically established constant CRPIX translation.
+    out=native.deepcopy()
+    if band=="F444W":
+        need(wcs_match(reference,out,shape),"Reference WCS mismatch")
+    else:
+        need(np.allclose(reference.wcs.crpix-native.wcs.crpix,[44052.,51230.],rtol=0,atol=1e-6),"Unexpected CRPIX shift")
+        out.wcs.crpix=reference.wcs.crpix.copy()
+        need(wcs_match(reference,out,shape),"Corrected WCS does not match reference")
+    return out
 def scalar(v):
     return float(np.asarray(v).item())
 def payload_info(path,hdu):
@@ -155,7 +188,13 @@ def main(a):
     sites=sample_sites(grid,a.spacing,a.max_cells);sites.to_csv(a.out/"site_plan.csv",index_label="site")
     say("Catalog mask index")
     tree,radii,ncat=source_index(a.jwst/"Zhenkai/F444W_catalog_update/cosmos_F444W_v13_catalog_v1.fits")
-    rows=[];audit=[];raw=[];fileaudit=[]
+    rows=[];audit=[];raw=[];fileaudit=[];wcsaudit=[]
+    records=load_wcs_audit(a.wcs_audit)
+    reference_path=a.jwst/"Zhenkai"/"F444W_psf_matched_F444W_SCI_v13.fits"
+    with fits.open(reference_path,memmap=True,lazy_load_hdus=True) as refh:
+        refsc=p1.hdu(refh,["SCI",0,1]);reference=p1.celestial(refh,refsc)
+        verify_science_wcs(reference_path,refsc,reference,records["F444W"])
+        need(payload_info(reference_path,refsc)["status"]!="TRUNCATED_PAYLOAD","Reference truncated")
     profile=s3.Profile("F444W","ee")
     for band in BANDS:
         try:
@@ -170,14 +209,18 @@ def main(a):
                     return p,h,hd
                 sp,sh,sc=op("SCI")
                 need(str(sc.header.get("BUNIT","")).strip().replace(" ","")=="MJy/sr",band+" SCI unit unknown")
-                w=p1.celestial(sh,sc)
+                native=p1.celestial(sh,sc)
+                verify_science_wcs(sp,sc,native,records[band])
+                w=corrected_wcs(native,reference,sc.shape,band)
+                wcsaudit.append(dict(filter=band,native_crpix1=float(native.wcs.crpix[0]),native_crpix2=float(native.wcs.crpix[1]),used_crpix1=float(w.wcs.crpix[0]),used_crpix2=float(w.wcs.crpix[1]),mode="NATIVE" if band=="F444W" else "REVIEWED_CRPIX_CORRECTION",audit_sha256=WCS_AUDIT_HASHES["summary.json"]))
                 ep=base/(band+"_psf_matched_F444W_ERR_v13.fits")
                 err_reason=""
                 try:
                     ep,eh,er=op("ERR")
                     try:ew=p1.celestial(eh,er)
                     except ValueError:ew=None
-                    alignment=inspect_pair(sc,er,w,ew,False,band)
+                    alignment=inspect_pair(sc,er,native,ew,False,band)
+                    if band!="F444W":alignment="NATIVE_SCI_ERR_HEADER_MATCH_SHARED_CRPIX_CORRECTION"
                 except Exception as exc:
                     if band!="F444W":raise
                     # Empirical SCI+WHT route: no formal ERR flux conversion,
@@ -216,6 +259,7 @@ def main(a):
         pd.DataFrame(rows).to_csv(a.out/"local_depth_sites.csv",index=False)
         pd.DataFrame(audit).to_csv(a.out/"mosaic_audit.csv",index=False)
         pd.DataFrame(fileaudit).to_csv(a.out/"fits_payload_audit.csv",index=False)
+        pd.DataFrame(wcsaudit).to_csv(a.out/"wcs_applied.csv",index=False)
     d=pd.DataFrame(rows);pd.DataFrame(raw,columns=["site","filter","x","y","flux_ujy","formal_sigma_ujy"]).to_csv(a.out/"blank_flux_measurements.csv.gz",index=False)
     g=d[d.status.eq("PILOT_MEASURED")].copy() if len(d) else pd.DataFrame()
     if len(g):
@@ -230,7 +274,7 @@ def main(a):
         ax.set_xticks(range(4),BANDS);ax.set_ylabel("Point-source 5-sigma depth (AB)")
         fig.savefig(a.out/"v13_depth_pilot.png",dpi=200);plt.close(fig)
     summary=dict(status="PILOT_COMPLETE" if len(g)==4*len(sites) else "PILOT_PARTIAL" if len(g) else "NO_VALID_DEPTH",gate="HOLD_FOR_REVIEW",sites=len(sites),catalog_mask_sources=ncat,processed_filters=[r["filter"] for r in audit if r["status"]=="PROCESSED"],measured_site_filter_pairs=len(g),expected_site_filter_pairs=4*len(sites),empirical_only_filters=[r["filter"] for r in audit if r.get("depth_method")=="EMPIRICAL_ONLY"],
-        plan_sha256=digest(p),notes=["PSF-matched native v13 coadds, not independent epochs.","F444W EE proxy shared across matched images; actual empirical PSF validation pending.","Pilot catalog masks 0.45/0.8/1.8/4 arcsec; not segmentation masks, bright/extended residuals possible.","No morphology cut or new SED fitting. Missing WHT in blue bands uses finite SCI and positive ERR; final footprint QC required.","One randomly chosen grid site per sampled cell; not an area-complete map or completeness.","For F444W, empirical SCI+WHT depth may be reported separately if ERR is not validated; no units assumed for ERR.","Only full pixel payloads accepted; missing FITS padding is logged separately.","No downloads or injections."])
+        plan_sha256=digest(p),wcs_audit_sha256=WCS_AUDIT_HASHES["summary.json"],notes=["Reviewed 01C2 CRPIX shift is applied in memory to the three blue science WCS only after path/size/header checks; original FITS unchanged. Blue ERR paired by matching original SCI/ERR header and shape; physical ERR alignment remains a pilot assumption.","PSF-matched native v13 coadds, not independent epochs.","F444W EE proxy shared across matched images; actual empirical PSF validation pending.","Pilot catalog masks 0.45/0.8/1.8/4 arcsec; not segmentation masks, bright/extended residuals possible.","No morphology cut or new SED fitting. Missing WHT in blue bands uses finite SCI and positive ERR; final footprint QC required.","One randomly chosen grid site per sampled cell; not an area-complete map or completeness.","For F444W, empirical SCI+WHT depth may be reported separately if ERR is not validated; no units assumed for ERR.","Only full pixel payloads accepted; missing FITS padding is logged separately.","No downloads or injections."])
     (a.out/"summary.json").write_text(json.dumps(summary,indent=2)+"\n");say(json.dumps(summary,indent=2))
 def self_test():
     need(abs(ab(.02)-26.4)<1e-10,"AB conversion")
@@ -240,6 +284,9 @@ def self_test():
     need(scalar(np.array(1.25))==1.25 and int(round(scalar(np.array(2.8))))==3,"Scalar WCS conversion")
     from astropy.wcs import WCS
     w=WCS(naxis=2);w.wcs.crpix=[101,101];w.wcs.cdelt=[-.03/3600,.03/3600];w.wcs.crval=[150.12,2.2];w.wcs.ctype=["RA---TAN","DEC--TAN"]
+    shifted=w.deepcopy();shifted.wcs.crpix=w.wcs.crpix-np.array([44052.,51230.])
+    repaired=corrected_wcs(shifted,w,(201,201),"F115W")
+    need(wcs_match(w,repaired,(201,201)) and not wcs_match(w,shifted,(201,201)),"CRPIX correction test")
     ra,de=w.all_pix2world(100,100,0)
     site=type("Site",(),dict(ra_deg=scalar(ra),dec_deg=scalar(de)))()
     rng=np.random.default_rng(42);image=rng.normal(size=(201,201));weights=np.ones_like(image)
@@ -253,11 +300,11 @@ def self_test():
     need(rec2["status"]=="PILOT_MEASURED" and rec2["depth_method"]=="MAX_EMPIRICAL_FORMAL","Formal+empirical synthetic patch test")
     say("01C helper and synthetic WCS/patch tests passed")
 if __name__=="__main__":
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument("--plan",type=Path);p.add_argument("--out",type=Path);p.add_argument("--jwst",type=Path,default=Path("/mnt/E_202/JWST"));p.add_argument("--spacing",type=float,default=120);p.add_argument("--max-cells",type=int,default=48);p.add_argument("--proposals",type=int,default=4096);p.add_argument("--half-arcsec",type=float,default=15);p.add_argument("--reference-grid",type=Path,default=Path("/mnt/E_202/JWST/Dave125_PM_revision/reference_grid.csv.gz"));p.add_argument("--self-test",action="store_true")
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument("--plan",type=Path);p.add_argument("--out",type=Path);p.add_argument("--jwst",type=Path,default=Path("/mnt/E_202/JWST"));p.add_argument("--spacing",type=float,default=120);p.add_argument("--max-cells",type=int,default=48);p.add_argument("--proposals",type=int,default=4096);p.add_argument("--half-arcsec",type=float,default=15);p.add_argument("--reference-grid",type=Path,default=Path("/mnt/E_202/JWST/Dave125_PM_revision/reference_grid.csv.gz"));p.add_argument("--wcs-audit",type=Path);p.add_argument("--self-test",action="store_true")
     a=p.parse_args()
     if a.self_test:self_test()
     else:
-        if not a.plan or not a.out or a.out.exists() or a.spacing<=0 or a.max_cells<0 or a.proposals<128 or a.half_arcsec<4:p.error("Invalid input or output exists")
+        if not a.plan or not a.wcs_audit or not a.out or a.out.exists() or a.spacing<=0 or a.max_cells<0 or a.proposals<128 or a.half_arcsec<4:p.error("Invalid input or output exists")
         code=0
         try:self_test();main(a)
         except Exception:
