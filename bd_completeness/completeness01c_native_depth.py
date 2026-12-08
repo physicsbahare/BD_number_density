@@ -65,8 +65,8 @@ def inspect_pair(sc,er,sw,ew,allow,label):
         need(wcs_match(sw,ew,sc.shape),label+" WCS mismatch")
         alignment="WCS_MATCH"
     # Do not infer flux units from filenames. FITS headers must support conversion.
-    units=[str(h.header.get("BUNIT","")).strip().replace(" ","").lower() for h in (sc,er)]
-    need(units==["mjy/sr","mjy/sr"],label+" SCI/ERR units need verification: "+str(units))
+    units=[str(h.header.get("BUNIT","")).strip().replace(" ","") for h in (sc,er)]
+    need(units==["MJy/sr","MJy/sr"],label+" SCI/ERR units need verification: "+str(units))
     return alignment
 def measure_site(sc,er,wh,w,site,tree,radii,pix,sr,k,n,half,rng):
     cx,cy=w.all_world2pix(site.ra_deg,site.dec_deg,0,quiet=True)
