@@ -47,15 +47,50 @@ def source_index(cat):
     # Mask all catalog sources, with larger exclusion for bright objects.
     # These are pilot exclusion radii, not morphological selections.
     r=np.full(len(mag),.45)
-    r[np.isfinite(mag)&(mag<24)]=.8
-    r[np.isfinite(mag)&(mag<21)]=1.8
-    r[np.isfinite(mag)&(mag<18)]=4.
+    # Negative/sentinel magnitudes are not evidence of bright sources.
+    good=np.isfinite(mag)&(mag>0)
+    r[good&(mag<24)]=.8
+    r[good&(mag<21)]=1.8
+    r[good&(mag<18)]=4.
     return cKDTree(xy(ra[ok],de[ok])),r[ok],int(ok.sum())
 def wcs_match(w,other,shape):
     ny,nx=shape
     xx=np.array([0,nx-1,0,nx-1,(nx-1)/2]);yy=np.array([0,0,ny-1,ny-1,(ny-1)/2])
     rr,dd=w.all_pix2world(xx,yy,0);u,v=other.all_world2pix(rr,dd,0,quiet=True)
     return np.isfinite(u+v).all() and np.max(np.hypot(u-xx,v-yy))<.2
+def scalar(v):
+    return float(np.asarray(v).item())
+def payload_info(path,hdu):
+    # For a regular uncompressed 2-D image, BITPIX and NAXIS describe
+    # the stored (unpadded) data payload. Never memmap a truncated payload.
+    head=hdu.header
+    need(head.get("NAXIS")==2 and not head.get("ZIMAGE",False),"Expected regular 2D FITS image")
+    need(head.get("PCOUNT",0)==0 and head.get("GCOUNT",1)==1,"Unexpected FITS group format")
+    fi=hdu.fileinfo()
+    need(fi is not None and fi.get("datLoc") is not None,"Missing FITS data offset")
+    size=path.stat().st_size
+    end=int(fi["datLoc"])+int(np.prod(hdu.shape,dtype=np.int64))*abs(int(head["BITPIX"]))//8
+    padded=int(fi["datLoc"])+int(fi["datSpan"])
+    state="TRUNCATED_PAYLOAD" if size<end else "PAYLOAD_OK_PADDING_SHORT" if size<padded else "PAYLOAD_PRESENT"
+    return dict(path=str(path),file_bytes=size,payload_end_bytes=end,padded_end_bytes=padded,status=state,bunit=str(head.get("BUNIT","")))
+def verify_wht_from_reference(sc,wh,w,grid_path):
+    # Revalidate the exact WHT/SCI pixel-index pairing against archived
+    # positive weights on the frozen 12-arcsec reference grid.
+    g=pd.read_csv(grid_path,usecols=["ra_deg","dec_deg","wht"])
+    g=g[np.isfinite(g.wht)&(g.wht>0)].reset_index(drop=True)
+    need(len(g)==48022,"Unexpected frozen positive-WHT grid")
+    ids=np.random.default_rng(SEED).choice(len(g),size=1024,replace=False)
+    q=g.iloc[ids]
+    x,y=w.all_world2pix(q.ra_deg.to_numpy(),q.dec_deg.to_numpy(),0,quiet=True)
+    need(np.isfinite(x+y).all(),"Reference WHT coordinate error")
+    ix=np.rint(x).astype(int);iy=np.rint(y).astype(int)
+    ny,nx=sc.shape
+    need(np.all((ix>=0)&(ix<nx)&(iy>=0)&(iy<ny)),"Reference WHT pixel outside mosaic")
+    order=np.argsort(iy)
+    actual=np.asarray(wh.data[iy[order],ix[order]],float)
+    expected=q.wht.to_numpy(float)[order]
+    need(np.isfinite(actual).all() and np.allclose(actual,expected,rtol=1e-6,atol=0),"Frozen WHT values do not match SCI pixel coordinates")
+    return len(ids)
 def inspect_pair(sc,er,sw,ew,allow,label):
     need(sc.shape==er.shape,label+" shape mismatch")
     if ew is None:
@@ -71,13 +106,16 @@ def inspect_pair(sc,er,sw,ew,allow,label):
 def measure_site(sc,er,wh,w,site,tree,radii,pix,sr,k,n,half,rng):
     cx,cy=w.all_world2pix(site.ra_deg,site.dec_deg,0,quiet=True)
     need(np.isfinite(cx+cy),"Invalid WCS at site")
-    cx,cy=int(round(cx)),int(round(cy));rad=k.shape[0]//2
+    cx,cy=int(round(scalar(cx))),int(round(scalar(cy)));rad=k.shape[0]//2
     rr=int(np.ceil(half/pix));ny,nx=sc.shape
     x0,x1=max(0,cx-rr),min(nx,cx+rr+1);y0,y1=max(0,cy-rr),min(ny,cy+rr+1)
     need(x1-x0>2*rad+1 and y1-y0>2*rad+1,"Site outside image")
     # Sliced reads on the memmapped arrays. No full-mosaic conversion.
-    im=np.asarray(sc.data[y0:y1,x0:x1],float);err=np.asarray(er.data[y0:y1,x0:x1],float)
-    valid=np.isfinite(im)&np.isfinite(err)&(err>0)
+    im=np.asarray(sc.data[y0:y1,x0:x1],float)
+    err=None if er is None else np.asarray(er.data[y0:y1,x0:x1],float)
+    valid=np.isfinite(im)
+    if err is not None:valid&=np.isfinite(err)&(err>0)
+    else:need(wh is not None,"Empirical-only measurement requires WHT mask")
     if wh is not None:
         wt=np.asarray(wh.data[y0:y1,x0:x1]);valid&=np.isfinite(wt)&(wt>0)
     # Shared proposal seed across bands; fixed uniform proposals per cutout.
@@ -93,16 +131,20 @@ def measure_site(sc,er,wh,w,site,tree,radii,pix,sr,k,n,half,rng):
         if not valid[sl].all():reject["invalid_pixels"]+=1;continue
         if any(abs(x-u)<=2*rad and abs(y-v)<=2*rad for u,v in used):
             reject["overlap"]+=1;continue
-        f=float(np.sum(im[sl]*k)*sr*1e12);e=float(np.sqrt(np.sum((err[sl]*k)**2))*sr*1e12)
-        if not np.isfinite(f+e) or e<=0:reject["invalid_pixels"]+=1;continue
+        f=float(np.sum(im[sl]*k)*sr*1e12)
+        e=float(np.sqrt(np.sum((err[sl]*k)**2))*sr*1e12) if err is not None else np.nan
+        if not np.isfinite(f) or (err is not None and (not np.isfinite(e) or e<=0)):reject["invalid_pixels"]+=1;continue
         used.append((x,y));flux.append(f);formal.append(e)
     rec=dict(n_proposals=n,n_valid=len(flux),**reject,status="INSUFFICIENT_BLANK_POSITIONS")
     if len(flux)>=64:
-        v=np.array(flux);emp=mad(v);fo=float(np.median(formal))
+        v=np.array(flux);emp=mad(v);fo=float(np.median(formal)) if err is not None else np.nan
         if emp>0 and np.isfinite(emp):
-            adopted=max(emp,fo);med=float(np.median(v))
-            rec.update(status="PILOT_MEASURED",empirical_sigma_ujy=emp,formal_sigma_ujy=fo,adopted_sigma_ujy=adopted,
-                       median_flux_ujy=med,positive_tail_fraction=float(np.mean(v-med>5*emp)),depth_5sigma_ab=ab(adopted),empirical_to_formal=emp/fo)
+            adopted=max(emp,fo) if np.isfinite(fo) else emp
+            med=float(np.median(v))
+            rec.update(status="PILOT_MEASURED",depth_method="MAX_EMPIRICAL_FORMAL" if err is not None else "EMPIRICAL_ONLY",
+                       empirical_sigma_ujy=emp,formal_sigma_ujy=fo,adopted_sigma_ujy=adopted,
+                       empirical_depth_5sigma_ab=ab(emp),formal_depth_5sigma_ab=ab(fo) if np.isfinite(fo) else np.nan,
+                       median_flux_ujy=med,positive_tail_fraction=float(np.mean(v-med>5*emp)),depth_5sigma_ab=ab(adopted),empirical_to_formal=emp/fo if np.isfinite(fo) else np.nan)
     return rec,[(int(x+x0),int(y+y0),f,e) for (x,y),f,e in zip(used,flux,formal)]
 def main(a):
     a.out.mkdir(parents=True,exist_ok=False)
@@ -113,7 +155,7 @@ def main(a):
     sites=sample_sites(grid,a.spacing,a.max_cells);sites.to_csv(a.out/"site_plan.csv",index_label="site")
     say("Catalog mask index")
     tree,radii,ncat=source_index(a.jwst/"Zhenkai/F444W_catalog_update/cosmos_F444W_v13_catalog_v1.fits")
-    rows=[];audit=[];raw=[]
+    rows=[];audit=[];raw=[];fileaudit=[]
     profile=s3.Profile("F444W","ee")
     for band in BANDS:
         try:
@@ -122,12 +164,26 @@ def main(a):
                 def op(kind):
                     p=base/(band+"_psf_matched_F444W_"+kind+"_v13.fits")
                     h=stack.enter_context(fits.open(p,memmap=True,lazy_load_hdus=True))
-                    return p,h,p1.hdu(h,[kind,0,1])
-                sp,sh,sc=op("SCI");ep,eh,er=op("ERR")
+                    hd=p1.hdu(h,[kind,0,1])
+                    info=payload_info(p,hd);fileaudit.append(dict(filter=band,kind=kind,**info))
+                    need(info["status"]!="TRUNCATED_PAYLOAD",kind+" incomplete FITS pixel payload")
+                    return p,h,hd
+                sp,sh,sc=op("SCI")
+                need(str(sc.header.get("BUNIT","")).strip().replace(" ","")=="MJy/sr",band+" SCI unit unknown")
                 w=p1.celestial(sh,sc)
-                try:ew=p1.celestial(eh,er)
-                except ValueError:ew=None
-                alignment=inspect_pair(sc,er,w,ew,a.allow_same_index_err,band)
+                ep=base/(band+"_psf_matched_F444W_ERR_v13.fits")
+                err_reason=""
+                try:
+                    ep,eh,er=op("ERR")
+                    try:ew=p1.celestial(eh,er)
+                    except ValueError:ew=None
+                    alignment=inspect_pair(sc,er,w,ew,False,band)
+                except Exception as exc:
+                    if band!="F444W":raise
+                    # Empirical SCI+WHT route: no formal ERR flux conversion,
+                    # no ERR-based pixel mask and no silent unit assumption.
+                    err_reason=repr(exc);er=None;alignment="ERR_NOT_USED"
+                    say(band+" empirical-only: "+err_reason)
                 scales=np.asarray(proj_plane_pixel_scales(w))*3600;pix=float(np.sqrt(np.prod(scales)))
                 need(.025<pix<.035 and max(scales)/min(scales)<1.1,"Unexpected pixel geometry")
                 sr_geom=(pix/206264.80624709636)**2
@@ -139,8 +195,8 @@ def main(a):
                     try:ww=p1.celestial(hh,wh)
                     except ValueError:ww=None
                     if ww is None:
-                        need(a.allow_same_index_err,"WHT WCS unavailable; explicit same-index verification required")
-                        wm="WHT_SAME_INDEX_ASSUMED_EXPLICITLY"
+                        ncheck=verify_wht_from_reference(sc,wh,w,a.reference_grid)
+                        wm="WHT_FROZEN_GRID_MATCH_"+str(ncheck)
                     else:
                         need(wcs_match(w,ww,sc.shape),"WHT WCS mismatch");wm="WHT_WCS_MATCH"
                 rad=max(3,int(np.ceil(3*profile.fwhm/(2.355*pix))));k=s4.filter_kernel(profile,pix,rad)
@@ -153,15 +209,17 @@ def main(a):
                         rec.update(m);raw.extend(dict(site=int(i),filter=band,x=x,y=y,flux_ujy=f,formal_sigma_ujy=e) for x,y,f,e in v)
                     except Exception as e:rec.update(status="SITE_ERROR",reason=repr(e))
                     rows.append(rec)
-                audit.append(dict(filter=band,status="PROCESSED",alignment=alignment,mask_type=wm,pixel_scale_arcsec=pix,pixar_sr=sr,science=str(sp),error=str(ep)))
+                measured=sum(x["status"]=="PILOT_MEASURED" for x in rows if x["filter"]==band)
+                audit.append(dict(filter=band,status="PROCESSED" if measured else "NO_VALID_SITES",measured_sites=measured,alignment=alignment,mask_type=wm,pixel_scale_arcsec=pix,pixar_sr=sr,science=str(sp),error=str(ep),err_reason=err_reason,depth_method="MAX_EMPIRICAL_FORMAL" if er is not None else "EMPIRICAL_ONLY"))
         except Exception as e:audit.append(dict(filter=band,status="BLOCKED",reason=repr(e)))
         say(str(audit[-1]))
         pd.DataFrame(rows).to_csv(a.out/"local_depth_sites.csv",index=False)
         pd.DataFrame(audit).to_csv(a.out/"mosaic_audit.csv",index=False)
-    d=pd.DataFrame(rows);pd.DataFrame(raw).to_csv(a.out/"blank_flux_measurements.csv.gz",index=False)
+        pd.DataFrame(fileaudit).to_csv(a.out/"fits_payload_audit.csv",index=False)
+    d=pd.DataFrame(rows);pd.DataFrame(raw,columns=["site","filter","x","y","flux_ujy","formal_sigma_ujy"]).to_csv(a.out/"blank_flux_measurements.csv.gz",index=False)
     g=d[d.status.eq("PILOT_MEASURED")].copy() if len(d) else pd.DataFrame()
     if len(g):
-        g.groupby("filter").agg(n_sites=("depth_5sigma_ab","size"),median_depth_ab=("depth_5sigma_ab","median"),p16_depth_ab=("depth_5sigma_ab",lambda x:x.quantile(.16)),p84_depth_ab=("depth_5sigma_ab",lambda x:x.quantile(.84)),median_noise_ratio=("empirical_to_formal","median")).reset_index().to_csv(a.out/"mosaic_depth_pilot_summary.csv",index=False)
+        g.groupby(["filter","depth_method"]).agg(n_sites=("depth_5sigma_ab","size"),median_empirical_depth_ab=("empirical_depth_5sigma_ab","median"),median_depth_ab=("depth_5sigma_ab","median"),p16_depth_ab=("depth_5sigma_ab",lambda x:x.quantile(.16)),p84_depth_ab=("depth_5sigma_ab",lambda x:x.quantile(.84)),median_noise_ratio=("empirical_to_formal","median")).reset_index().to_csv(a.out/"mosaic_depth_pilot_summary.csv",index=False)
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
@@ -171,17 +229,31 @@ def main(a):
             if len(q):ax.scatter(np.full(len(q),i)+np.random.default_rng(SEED+i).uniform(-.12,.12,len(q)),q.depth_5sigma_ab,s=12,alpha=.6);ax.plot([i-.2,i+.2],[q.depth_5sigma_ab.median()]*2,c="black")
         ax.set_xticks(range(4),BANDS);ax.set_ylabel("Point-source 5-sigma depth (AB)")
         fig.savefig(a.out/"v13_depth_pilot.png",dpi=200);plt.close(fig)
-    summary=dict(status="PILOT_COMPLETE" if len(g) else "NO_VALID_DEPTH",gate="HOLD_FOR_REVIEW",sites=len(sites),catalog_mask_sources=ncat,processed_filters=[r["filter"] for r in audit if r["status"]=="PROCESSED"],measured_site_filter_pairs=len(g),expected_site_filter_pairs=4*len(sites),allow_same_index_err=a.allow_same_index_err,
-        plan_sha256=digest(p),notes=["PSF-matched native v13 coadds, not independent epochs.","F444W EE proxy shared across matched images; actual empirical PSF validation pending.","Pilot catalog masks 0.45/0.8/1.8/4 arcsec; not segmentation masks, bright/extended residuals possible.","No morphology cut or new SED fitting. Missing WHT in blue bands uses finite SCI and positive ERR; final footprint QC required.","One randomly chosen grid site per sampled cell; not an area-complete map or completeness.","No downloads or injections."])
+    summary=dict(status="PILOT_COMPLETE" if len(g)==4*len(sites) else "PILOT_PARTIAL" if len(g) else "NO_VALID_DEPTH",gate="HOLD_FOR_REVIEW",sites=len(sites),catalog_mask_sources=ncat,processed_filters=[r["filter"] for r in audit if r["status"]=="PROCESSED"],measured_site_filter_pairs=len(g),expected_site_filter_pairs=4*len(sites),empirical_only_filters=[r["filter"] for r in audit if r.get("depth_method")=="EMPIRICAL_ONLY"],
+        plan_sha256=digest(p),notes=["PSF-matched native v13 coadds, not independent epochs.","F444W EE proxy shared across matched images; actual empirical PSF validation pending.","Pilot catalog masks 0.45/0.8/1.8/4 arcsec; not segmentation masks, bright/extended residuals possible.","No morphology cut or new SED fitting. Missing WHT in blue bands uses finite SCI and positive ERR; final footprint QC required.","One randomly chosen grid site per sampled cell; not an area-complete map or completeness.","For F444W, empirical SCI+WHT depth may be reported separately if ERR is not validated; no units assumed for ERR.","Only full pixel payloads accepted; missing FITS padding is logged separately.","No downloads or injections."])
     (a.out/"summary.json").write_text(json.dumps(summary,indent=2)+"\n");say(json.dumps(summary,indent=2))
 def self_test():
     need(abs(ab(.02)-26.4)<1e-10,"AB conversion")
     need(abs(mad(np.array([-1.,0.,1.]))-1.482602218505602)<1e-12,"MAD")
     q=pd.DataFrame({"ra_deg":[150.12,150.12001,150.16],"dec_deg":[2.2,2.2,2.2]})
     need(len(sample_sites(q,120,1))==1,"site cap")
-    say("01C helper tests passed")
+    need(scalar(np.array(1.25))==1.25 and int(round(scalar(np.array(2.8))))==3,"Scalar WCS conversion")
+    from astropy.wcs import WCS
+    w=WCS(naxis=2);w.wcs.crpix=[101,101];w.wcs.cdelt=[-.03/3600,.03/3600];w.wcs.crval=[150.12,2.2];w.wcs.ctype=["RA---TAN","DEC--TAN"]
+    ra,de=w.all_pix2world(100,100,0)
+    site=type("Site",(),dict(ra_deg=scalar(ra),dec_deg=scalar(de)))()
+    rng=np.random.default_rng(42);image=rng.normal(size=(201,201));weights=np.ones_like(image)
+    im=type("HDU",(),dict(data=image,shape=image.shape))()
+    wh=type("HDU",(),dict(data=weights,shape=weights.shape))()
+    tree=cKDTree(np.array([[1e8,1e8]]))
+    kernel=np.array([[0.,-1.,0.],[-1.,4.,-1.],[0.,-1.,0.]])
+    rec,values=measure_site(im,None,wh,w,site,tree,np.array([.45]),.03,2e-14,kernel,512,2.,np.random.default_rng(43))
+    need(rec["status"]=="PILOT_MEASURED" and rec["depth_method"]=="EMPIRICAL_ONLY" and np.isnan(rec["formal_sigma_ujy"]),"Empirical-only synthetic patch test")
+    rec2,_=measure_site(im,wh,None,w,site,tree,np.array([.45]),.03,2e-14,kernel,512,2.,np.random.default_rng(43))
+    need(rec2["status"]=="PILOT_MEASURED" and rec2["depth_method"]=="MAX_EMPIRICAL_FORMAL","Formal+empirical synthetic patch test")
+    say("01C helper and synthetic WCS/patch tests passed")
 if __name__=="__main__":
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument("--plan",type=Path);p.add_argument("--out",type=Path);p.add_argument("--jwst",type=Path,default=Path("/mnt/E_202/JWST"));p.add_argument("--spacing",type=float,default=120);p.add_argument("--max-cells",type=int,default=48);p.add_argument("--proposals",type=int,default=512);p.add_argument("--half-arcsec",type=float,default=10);p.add_argument("--allow-same-index-err",action="store_true");p.add_argument("--self-test",action="store_true")
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument("--plan",type=Path);p.add_argument("--out",type=Path);p.add_argument("--jwst",type=Path,default=Path("/mnt/E_202/JWST"));p.add_argument("--spacing",type=float,default=120);p.add_argument("--max-cells",type=int,default=48);p.add_argument("--proposals",type=int,default=4096);p.add_argument("--half-arcsec",type=float,default=15);p.add_argument("--reference-grid",type=Path,default=Path("/mnt/E_202/JWST/Dave125_PM_revision/reference_grid.csv.gz"));p.add_argument("--self-test",action="store_true")
     a=p.parse_args()
     if a.self_test:self_test()
     else:
