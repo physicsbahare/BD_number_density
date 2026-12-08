@@ -301,6 +301,9 @@ def main(a):
         if len(links)!=11305 or links.duplicated(["candidate_id","filename"]).any() or links.candidate_id.nunique()!=212:raise ValueError("Refined plan count mismatch")
         if d212 is not None and set(links.candidate_id)!=set(d212.candidate_id):raise ValueError("Refined plan roster mismatch")
         if not set(links.filename)<=set(x["filename"] for x in plans if x["scope"]=="PM212_REFINED_CAL"):raise ValueError("Refined links not covered")
+        if d212 is not None:
+            q=links.merge(d212[["candidate_id","ra_deg","dec_deg"]],on="candidate_id",suffixes=("","_ref"),validate="many_to_one")
+            if any(not np.allclose(q[c],q[c+"_ref"],atol=1e-9,rtol=0) for c in ("ra_deg","dec_deg")):raise ValueError("Refined coordinates mismatch")
     except Exception as e:hold.append("PM212 links: "+repr(e));links=None
     primary=set()
     try:
@@ -318,14 +321,20 @@ def main(a):
     for x in [a.models,j,bd,Path.home(),*a.extra_root]:
         x=x.resolve()
         if x not in roots:roots.append(x)
-    byname=collections.defaultdict(list);modelgroups={};filterrows=[];empirical=[];other=[];samples={};partial=[]
+    byname=collections.defaultdict(list);modelgroups={};filterrows=[];empirical=[];other=[];samples={};partial=[];native=[];psfs=[]
     for root in roots:
         say("SCAN "+str(root))
         for p in scan(root,a.max_files,a.seconds,a.depth,set(roots)-{root},roots_info):
             name=p.name;lower=name.lower()
             try:
                 if PRODUCT.match(name):
-                    byname[name.lower()].append(str(p))
+                    byname[name.lower().removesuffix(".gz")].append(str(p))
+                if lower.endswith((".fits",".fits.gz",".fit")) and not PRODUCT.match(name):
+                    bands=sorted(set(b.upper() for b in BAND_RE.findall(name)))
+                    if "psf" in lower and re.search(r"psf(?:ex|[_-]|\\.)|_psf",lower) and "psf_matched" not in lower:
+                        psfs.append({**describe(p),"bands":";".join(bands)})
+                    if bands and re.search(r"mosaic|psf_matched|(?:^|[_-])(?:sci|wht|err|exp)(?:[_-]|\\.)|primer|grizli",lower):
+                        native.append({**describe(p),"bands":";".join(bands)})
                 if name in EXACT_NAMES or re.search(r"(?:sed00|pm212|dave125).*(?:summary|manifest|inventory)\.json$",lower):
                     other.append(describe(p))
                 hint=filter_hint(p)
@@ -349,6 +358,8 @@ def main(a):
     if any(r["status"]!="COMPLETE" for r in roots_info):warn.append("Some discovery roots were absent/bounded/partial; NOT_LOCATED is not proof of absence.")
     tab(out/"discovered_relevant_files.csv",other)
     tab(out/"partial_downloads.csv",partial,["path","exists","is_file","bytes"])
+    tab(out/"survey_mosaics_inventory.csv",native,["path","exists","is_file","bytes","bands"])
+    tab(out/"psf_file_candidates.csv",psfs,["path","exists","is_file","bytes","bands"])
     mg=list(modelgroups.values());tab(out/"model_inventory.csv",mg,["family","directory","spectral_file_candidates","archives","bytes","examples"])
     js(out/"model_metadata_samples.json",[{"family":k[0],"kind":k[1],**sample_model(p)} for k,p in samples.items()])
     model_summary=[]
@@ -367,6 +378,7 @@ def main(a):
     tab(out/"filter_status.csv",filter_status)
     js(out/"filter_metadata_samples.json",filter_samples)
     tab(out/"empirical_spectrum_candidates.csv",empirical,["path","exists","is_file","bytes"])
+    if not psfs:hold.append("No PSF file candidates located; PSF library still requires per-filter validation")
     if not empirical:hold.append("Confirmed BD spectral library not located; empirical identification/coverage still needs validation")
     else:warn.append("Empirical candidate filenames do not establish confirmed classification or wavelength coverage.")
 
@@ -377,6 +389,8 @@ def main(a):
     # Header-read each matching full product once (uncompressed). A full-file
     # presence check does not guarantee data integrity. Preserve duplicate paths.
     image_rows=[];header_rows=[]
+    plan_by_name=collections.defaultdict(list)
+    for entry in plans:plan_by_name[entry["filename"]].append(entry)
     for name in sorted(products|set(byname)):
         paths=sorted(set(byname.get(name.lower(),[])))
         state="NOT_LOCATED"
@@ -390,7 +404,19 @@ def main(a):
                 if not chosen:state="COMPRESSED_PRESENT_UNCHECKED";chosen=file
                 continue
             r=fit_header(p);r["filename"]=name;header_rows.append(r)
-            if r["status"]=="HEADER_OK" and r.get("has_err") and r.get("has_mask"):
+            matches=True
+            for spec in plan_by_name[name]:
+                expected_filter=str(spec["filter"]).upper()
+                if BAND_RE.fullmatch(expected_filter) and str(r.get("filter","")).upper()!=expected_filter:matches=False
+                expected_program=str(spec["program"]).removesuffix(".0").lstrip("0")
+                if expected_program.isdigit() and str(r.get("program","")).lstrip("0")!=expected_program:matches=False
+                for key,header_key in (("t_min","mjd_start"),("t_max","mjd_end")):
+                    try:
+                        expected=float(spec[key])
+                        if np.isfinite(expected) and (r.get(header_key) is None or abs(float(r[header_key])-expected)>.1):matches=False
+                    except (TypeError,ValueError):pass
+            r["plan_metadata_match"]=matches
+            if r["status"]=="HEADER_OK" and matches and r.get("has_err") and r.get("has_mask"):
                 state="HEADER_OK";chosen=file;break
             if not chosen:state="PRESENT_HEADER_OR_HDU_PROBLEM";chosen=file
         image_rows.append(dict(filename=name,local_status=state,local_path=chosen,n_paths=len(paths),all_paths=json.dumps(paths)))
@@ -442,7 +468,7 @@ def main(a):
         try:env[n]=md.version(n)
         except md.PackageNotFoundError:env[n]="NOT_INSTALLED"
     js(out/"environment.json",{"host":socket.gethostname(),"python":sys.executable,"python_version":sys.version,"packages":env,"free_gib":{str(x):shutil.disk_usage(x).free/1024**3 for x in (j,bd,a.models) if x.is_dir()}})
-    summary=dict(status="INVENTORY_COMPLETE",gate="HOLD_FOR_REVIEW",dave_candidates=dave_n,bd212_candidates=0 if d212 is None else len(d212),model_families=model_summary,filters=filter_status,empirical_candidate_files=len(empirical),dated_plan_counts=dict(collections.Counter(x["scope"] for x in inv)),dave_full_i2d_not_header_checked=dave_missing,pm212_receipt_backed_links=len(cached),discovered_full_product_names=len(byname),hold_reasons=hold,warnings=warn,
+    summary=dict(status="INVENTORY_COMPLETE",gate="HOLD_FOR_REVIEW",dave_candidates=dave_n,bd212_candidates=0 if d212 is None else len(d212),model_families=model_summary,filters=filter_status,empirical_candidate_files=len(empirical),survey_mosaic_candidates=len(native),psf_candidates=len(psfs),dated_plan_counts=dict(collections.Counter(x["scope"] for x in inv)),dave_full_i2d_not_header_checked=dave_missing,pm212_receipt_backed_links=len(cached),discovered_full_product_names=len(byname),hold_reasons=hold,warnings=warn,
         notes=["No new data downloaded or injected; no morphology or contaminant completeness.",
                "Bounded scans and filename hints are discovery only. Missing means not located; no assertion of archive absence.",
                "FITS header checks do not validate pixel values or checksums. Existing patch receipts do not establish readiness at new spatial positions.",
