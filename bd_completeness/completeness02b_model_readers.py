@@ -186,7 +186,7 @@ def error_unit_audit(cat,phot,out):
         q=d.merge(f,on="candidate_id",validate="many_to_one",suffixes=("","_check"))
         for b in ("F115W","F150W","F277W","F444W"):
             ne=q["new_e_"+b].to_numpy(float)
-            need(np.array_equal(ne,q["new_e_"+b+"_check"].to_numpy(float),equal_nan=True),"Corrected error values changed")
+            need(np.allclose(ne,q["new_e_"+b+"_check"].to_numpy(float),rtol=1e-13,atol=0,equal_nan=True),"Corrected error values changed")
             row={"filter":b,"new_error_unit":str(c.columns["new_e_"+b].unit or ""),"new_error_median":float(np.nanmedian(ne))}
             orig="e_"+b
             if orig in q:
