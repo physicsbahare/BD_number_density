@@ -95,7 +95,7 @@ def main(a):
         return remote(uri)
     archive._open_remote_cal=local_first
     allpairs=[];allsummary=[];all_epochs=[]
-    for cid in [423357,1038406,711005,268944,920430]:
+    for cid in a.targets:
         dest=a.out/f"candidate_{cid}";dest.mkdir()
         row=roster[roster.candidate_id.astype(int)==cid].iloc[0];ra=float(row.ra_deg);dec=float(row.dec_deg)
         results=[];epoch_rows=[];pairplan=[];groups={};measured={}
@@ -167,8 +167,20 @@ def main(a):
                     products.to_csv(d/"products.csv",index=False)
                     er.update(n_products=len(products),n_local_products=int(products.local_file_count.gt(0).sum()),products_origin=g.get("products_origin","FIXED_SUPPORT_LIST" if "products" in g else "MAST_PRODUCT_QUERY"))
                     if products.empty:raise ValueError("No long-channel CAL products")
-                    ex,au=_load_all_covering(cid,ra,dec,"early",b,products)
-                    csv(d/"coverage.csv",au)
+                    ex=[];au=[]
+                    for j in range(len(products)):
+                        one=products.iloc[j:j+1]
+                        name=str(one.iloc[0].productFilename)
+                        say(f"{cid} {key} CAL {j+1}/{len(products)} START {name}")
+                        try:
+                            xx,aa=_load_all_covering(cid,ra,dec,"early",b,one)
+                            ex.extend(xx);au.extend(aa)
+                            say(f"{cid} {key} CAL {j+1}/{len(products)} END "+str([v.get("status") for v in aa]))
+                        except Exception as exc:
+                            au.append(dict(productFilename=name,status="ERROR:"+repr(exc)))
+                            say(f"{cid} {key} CAL {j+1}/{len(products)} ERROR {exc!r}")
+                        csv(d/"coverage.csv",au)
+                        csv(a.out/"cal_access_audit.csv",access)
                     er.update(n_covering=len(ex),n_outside=sum(x["status"]=="OUTSIDE_DETECTOR" for x in au),
                               n_product_errors=sum(str(x["status"]).startswith("ERROR") or x["status"]=="MISSING_SCI_ERR_DQ" for x in au))
                     rr=[];cc=[];goodex=[]
@@ -271,14 +283,16 @@ def main(a):
         save(dest/"summary.json",s);allsummary.append(s);allpairs.extend(results);all_epochs.extend(epoch_rows)
         csv(a.out/"candidate_summary.csv",allsummary);csv(a.out/"all_pair_results.csv",allpairs);csv(a.out/"all_epoch_audit.csv",all_epochs);csv(a.out/"cal_access_audit.csv",access)
     save(a.out/"summary.json",dict(status="REAL_SOURCE_AUDIT_COMPLETE_REVIEW_REQUIRED",candidates=allsummary,remote_unique_attempts=len(remote_names),local_index_count=len(index),
-        notes=["Only five unresolved Dave sources; published two not remeasured. Public NIRCam imaging long-channel filters listed in code, minimum 30 days; not all wavelengths or instruments.",
+        notes=["Requested subset of unresolved Dave sources: "+str(a.targets)+". Published two not remeasured. Public NIRCam imaging long-channel filters listed in code, minimum 30 days; not all wavelengths or instruments.",
         "Remote reads are bounded range requests, not persistent downloads. Missing products and caps remain unknown. Previous 423357 outputs copied read-only if found.",
         "No largest-motion pair selection. Nominal significance, zero consistency and 95% norm upper bound assume pipeline marginal errors; not empirically calibrated. A failed centroid is not zero motion.",
         "Two-epoch displacement can contain parallax/chromatic systematics. CAL and discovery i2d share photons. Exact 423357 discovery pair takes priority; F410M is support. Visual association, LOO and controls require review."]))
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--repo",type=Path,required=True);p.add_argument("--inventory",type=Path,required=True);p.add_argument("--root",type=Path,default=Path("/mnt/E_202/JWST"));p.add_argument("--extra-root",type=Path,action="append",default=[]);p.add_argument("--out",type=Path,required=True);p.add_argument("--remote",action="store_true");p.add_argument("--max-remote",type=int,default=160);p.add_argument("--trials",type=int,default=100)
+    p.add_argument("--targets",type=int,nargs="+",default=[423357,1038406,711005,268944,920430])
     a=p.parse_args()
+    if len(set(a.targets))!=len(a.targets) or not set(a.targets)<=TARGETS:p.error("Targets must be distinct unresolved Dave IDs")
     if a.out.exists() or a.max_remote<0 or a.trials<0:p.error("New output required; nonnegative limits")
     rc=0
     try:main(a)
