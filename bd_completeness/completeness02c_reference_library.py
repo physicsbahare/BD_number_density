@@ -17,7 +17,7 @@ import completeness02b_model_readers as m
 DOC="https://jwst-docs.stsci.edu/jwst-near-infrared-camera/nircam-instrumentation/nircam-filters"
 ZEN="https://zenodo.org/api/records/14976898"
 PIVOTS=dict(F070W=.705,F090W=.902,F115W=1.154,F140M=1.405,F150W=1.501,F182M=1.845,F200W=1.988,F210M=2.096,F212N=2.121,F250M=2.503,F277W=2.776,F300M=2.996,F335M=3.362,F356W=3.565,F360M=3.623,F410M=4.083,F430M=4.281,F444W=4.402,F460M=4.630,F480M=4.817)
-VERSION="02C_v1"
+VERSION="02C_v2"
 LIMIT=250*1024**2
 def say(x):print(x,flush=True)
 def need(v,msg):
@@ -50,14 +50,36 @@ def fetch(url,p,limit=LIMIT,checksum=None):
         if checksum:need(h.hexdigest()==checksum.split(":",1)[1],"Download checksum mismatch")
     tmp.replace(p);return p
 class Links(HTMLParser):
-    def __init__(self):super().__init__();self.links=[];self.current=None
+    def __init__(self):super().__init__();self.links=[];self.current=None;self.recent="";self.skip=0
     def handle_starttag(self,tag,attrs):
-        if tag=="a":
-            self.current=[dict(attrs).get("href",""),""]
+        if tag in ("script","style"):self.skip+=1
+        if tag=="a" and not self.skip:
+            a=dict(attrs)
+            self.current=[a.get("href",""),"",self.recent[-600:],a.get("title","")]
     def handle_data(self,d):
+        if self.skip:return
         if self.current is not None:self.current[1]+=d
+        self.recent=(self.recent+" "+d)[-1000:]
     def handle_endtag(self,tag):
+        if tag in ("script","style"):self.skip=max(0,self.skip-1)
         if tag=="a" and self.current is not None:self.links.append(self.current);self.current=None
+def discover_zip_links(html,base):
+    parser=Links();parser.feed(html)
+    candidates=[];audit=[]
+    for href,label,context,title in parser.links:
+        if not href:continue
+        url=urljoin(base,href)
+        host=urlparse(url).hostname or ""
+        if urlparse(url).scheme!="https" or not (host=="stsci.edu" or host.endswith(".stsci.edu")):continue
+        hay=(href+" "+label+" "+title).lower()
+        ctx=" ".join(context.lower().split())
+        iszip=bool(re.search(r"(?<![a-z])zip(?![a-z])",hay)) and not re.search(r"tar\.gz|\.tgz",hay)
+        if not iszip:continue
+        named=bool(re.search(r"(?:v(?:er(?:sion)?)?[ _.-]*7(?:[_.-]0)?\b|2025)",hay) and re.search(r"nircam|throughput|filter",hay))
+        contextual=bool(re.search(r"download all jwst\s*\+\s*nircam throughput curves.{0,100}version\s*7\.0",ctx))
+        audit.append(dict(url=url,label=label,context=context,title=title,accepted=named or contextual))
+        if named or contextual:candidates.append(url)
+    return list(dict.fromkeys(candidates)),audit
 def official_zip(cache,manual):
     if manual:
         need(manual.is_file(),"Supplied STScI archive not found")
@@ -67,16 +89,8 @@ def official_zip(cache,manual):
     if target.is_file() and provenance.is_file():
         p=json.loads(provenance.read_text());need(sha(target)==p["sha256"],"Cached archive changed");return target,p
     r=requests.get(DOC,timeout=(20,60));r.raise_for_status()
-    parser=Links();parser.feed(r.text)
-    candidates=[]
-    for href,label in parser.links:
-        url=urljoin(r.url,href)
-        if urlparse(url).scheme!="https":continue
-        hay=(href+" "+label).lower()
-        if ("zip" in hay and re.search(r"(?:v(?:er(?:sion)?)?[ _.-]*7(?:[_.-]0)?\b|2025)",hay) and re.search(r"nircam|throughput|filter",hay)):
-            candidates.append(url)
-    candidates=list(dict.fromkeys(candidates))
-    js(cache/"nircam_link_discovery.json",{"page":DOC,"candidate_archive_urls":candidates})
+    candidates,audit=discover_zip_links(r.text,r.url)
+    js(cache/"nircam_link_discovery.json",{"page":DOC,"http_url":r.url,"candidate_archive_urls":candidates,"zip_links":audit,"html_bytes":len(r.content)})
     need(len(candidates)==1,"Could not uniquely discover official v7 ZIP; supply --reference-zip from official JDox page")
     url=candidates[0];fetch(url,target)
     need(zipfile.is_zipfile(target),"Retrieved official link is not a ZIP archive")
@@ -85,14 +99,15 @@ def official_zip(cache,manual):
 def official_curves(path,cache):
     curves={};rows=[]
     with zipfile.ZipFile(path) as z:
+        js(cache/"official_archive_members.json",{"members":[n for n in z.namelist()]})
         for band,pivot in PIVOTS.items():
             names=[]
             for n in z.namelist():
                 f=Path(n).name.lower()
                 if not f.endswith((".txt",".dat",".ascii",".csv")):continue
                 if not re.search(r"(?<![a-z0-9])"+band.lower()+r"(?![a-z0-9])",f):continue
-                if not re.search(r"mean|average|avg",f):continue
-                if re.search(r"coron|grism|nrc[ab][1-5]|nrc[ab]long|(?:module|mod)[_-]?[ab](?![a-z])",f):continue
+                if not re.search(r"mean|average|avg",n.lower()):continue
+                if re.search(r"coron|grism|nrc[ab][1-5]|nrc[ab]long|(?:module|mod)[_-]?[ab](?![a-z])",n.lower()):continue
                 names.append(n)
             if len(names)!=1:
                 rows.append(dict(filter=band,status="AMBIGUOUS_OR_MISSING",members=json.dumps(names)));continue
@@ -128,15 +143,20 @@ def empirical(cache):
         name=f["key"];size=int(f["size"]);ck=f.get("checksum","")
         need(Path(name).name==name and bool(name),"Unsafe filename")
         url=f.get("links",{}).get("self") or f.get("links",{}).get("download")
-        if url and urlparse(url).hostname=="zenodo.org" and ck and size>0 and total+size<=LIMIT and name.lower().endswith((".zip",".tar.gz",".tgz",".fits",".ecsv",".csv",".txt",".dat")):
-            p=fetch(url,out/name,limit=size,checksum=ck);total+=size
-            members=[]
-            if zipfile.is_zipfile(p):
-                with zipfile.ZipFile(p) as z:members=z.namelist()
-            rows.append(dict(filename=name,bytes=size,checksum=ck,status="DOWNLOADED_CHECKSUM_OK",archive_members=members))
+        if url and urlparse(url).hostname=="zenodo.org" and ck and size>0 and total+size<=LIMIT and name.lower().endswith((".zip",".tar.gz",".tgz",".fits",".ecsv",".csv",".txt",".dat",".mrt")):
+            try:
+                p=fetch(url,out/name,limit=size,checksum=ck);need(p.stat().st_size==size,"Size mismatch");total+=size
+                members=[]
+                if zipfile.is_zipfile(p):
+                    with zipfile.ZipFile(p) as z:members=z.namelist()
+                row=dict(filename=name,bytes=size,checksum=ck,status="DOWNLOADED_CHECKSUM_OK",archive_members=members)
+                if name.lower().endswith(".mrt"):
+                    row["header_preview"]=p.read_text(errors="replace").splitlines()[:25]
+                rows.append(row)
+            except Exception as e:rows.append(dict(filename=name,bytes=size,status="FAILED",reason=repr(e)))
         else:rows.append(dict(filename=name,bytes=size,status="NOT_DOWNLOADED"))
     js(cache/"empirical_inventory.json",{"doi":"10.5281/zenodo.14976898","title":j.get("metadata",{}).get("title"),"files":rows,"notes":"Not yet verified as complete usable per-object spectra; no spectra extracted or fitted."})
-    return len(rows),total
+    return len(rows),total,sum(x["status"]=="DOWNLOADED_CHECKSUM_OK" and x["filename"].lower().endswith(".mrt") for x in rows)
 def quadrature(w,fw,fr):
     # Reproduce 02B trapezoid of the union grid as sparse linear weights
     # on original spectrum knots. No interpolation outside coverage.
@@ -168,7 +188,10 @@ def selftest():
     ix,q,cv=quadrature(w,x,r);expected,cc=m.synthetic(w,f,x,r)
     need(np.isclose(q@f[ix],expected,rtol=1e-13) and np.isclose(cv,cc),"Sparse quadrature differs from 02B")
     need(np.isclose(q.sum(),1.,rtol=1e-13),"Flat Fnu test")
-    say("02C sparse quadrature self-test passed")
+    html='<p>Download all JWST + NIRCam throughput curves (version 7.0: Jan 2025): <a href="/files/123/opaque">tar.gz</a> <a href="/files/456/opaque">zip</a></p>'
+    urls,_=discover_zip_links(html,DOC)
+    need(urls==["https://jwst-docs.stsci.edu/files/456/opaque"],"Contextual link selection failed")
+    say("02C sparse quadrature and contextual link self-tests passed")
 def build(a,curves,curve_audit):
     db=a.out/"synthetic_library.sqlite"
     pool=list(m.model_pool(a.models))
@@ -264,9 +287,9 @@ def main(a):
         curves={};audit=[];result["reference_error"]=repr(e);say("Reference: "+repr(e))
     if not a.skip_empirical:
         try:
-            n,bytes_=empirical(a.cache);result.update(empirical_files_listed=n,empirical_bytes_downloaded_or_cached=bytes_)
+            n,bytes_,nspec=empirical(a.cache);result.update(empirical_files_listed=n,empirical_bytes_downloaded_or_cached=bytes_,empirical_spectra_downloaded=nspec)
         except Exception as e:result["empirical_error"]=repr(e);say("Empirical: "+repr(e))
-    for f in ("nircam_link_discovery.json","empirical_inventory.json"):
+    for f in ("nircam_link_discovery.json","official_archive_members.json","empirical_inventory.json"):
         p=a.cache/f
         if p.is_file():(a.out/f).write_bytes(p.read_bytes())
     js(a.out/"summary.json",result)
