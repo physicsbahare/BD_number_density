@@ -5,7 +5,7 @@ determines input products. A circular EE-constrained PSF is a pilot proxy,
 not the final detector/position-dependent PSF. Random-position robust noise,
 not a segmentation-masked final blank-sky map. No survey-wide extrapolation.
 """
-import argparse, hashlib, json, sys, zipfile
+import argparse, hashlib, json, sys, traceback, zipfile
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -149,7 +149,29 @@ def main(a):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--inventory",type=Path);p.add_argument("--out",type=Path);p.add_argument("--tiles",type=int,default=4);p.add_argument("--proposals",type=int,default=256);p.add_argument("--self-test",action="store_true")
-    a=p.parse_args();self_test()
-    if not a.self_test:
+    a=p.parse_args()
+    if a.self_test:
+        self_test()
+    else:
         if not a.inventory or not a.out or not 2<=a.tiles<=8 or a.proposals<128:p.error("Require inventory/out, tiles 2-8, proposals >=128")
-        main(a)
+        if a.out.exists():p.error("Output already exists; choose a new directory")
+        code=0
+        try:
+            self_test()
+            main(a)
+        except Exception:
+            traceback.print_exc()
+            code=1
+            a.out.mkdir(parents=True,exist_ok=True)
+            (a.out/"failure.txt").write_text(traceback.format_exc())
+        finally:
+            sys.stdout.flush();sys.stderr.flush()
+            target=a.out/"review_completeness01a.zip"
+            with zipfile.ZipFile(target,"w",zipfile.ZIP_DEFLATED) as z:
+                for f in sorted(a.out.iterdir()):
+                    if f.is_file() and (f.suffix in {".csv",".json",".png",".txt"} or f.name.endswith(".csv.gz")):
+                        z.write(f,f.name)
+                log=Path(str(a.out)+".log")
+                if log.is_file():z.write(log,"run.log")
+            say("REVIEW_ZIP="+str(target))
+        raise SystemExit(code)
