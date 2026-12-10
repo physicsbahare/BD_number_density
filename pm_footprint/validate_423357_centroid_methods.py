@@ -7,9 +7,13 @@ No new archive search, field completeness or morphology selection.
 import argparse, json, subprocess, sys, traceback, zipfile
 from pathlib import Path
 from dataclasses import replace
+print("START: loading NumPy",flush=True)
 import numpy as np
+print("START: loading pandas",flush=True)
 import pandas as pd
+print("START: loading SciPy",flush=True)
 from scipy.stats import beta
+print("START: numerical imports complete",flush=True)
 CID=423357
 RA,DEC=149.920227768166,1.98411953184297
 PIN="86914cddb088cd0172d43eaeb9c527cf7ed7cef4"
@@ -24,7 +28,9 @@ def need(ok,msg):
 def say(s):print(s,flush=True)
 def js(p,x):p.write_text(json.dumps(x,indent=2,default=lambda v:v.item() if isinstance(v,np.generic) else str(v))+"\n")
 def main(a):
+    say("START: checking pinned CAL repository")
     need(subprocess.check_output(["git","-C",str(a.repo),"rev-parse","HEAD"],text=True).strip()==PIN,"Wrong pinned CAL engine")
+    say("START: importing pinned CAL modules")
     sys.path[:0]=[str(a.repo/"src"),str(a.repo),str(a.repo/"first26"),str(a.repo/"scripts")]
     from remote_io_patch import install
     install()
@@ -34,21 +40,29 @@ def main(a):
     from astropy.coordinates import SkyCoord
     import astropy.units as u
     from astropy.io import fits
-    # Reuse local full CALs when available; otherwise same bounded remote
-    # range-read engine as original candidate audit. Exactly nine products.
-    names={n for v in FILES.values() for n in v};index={}
-    for p in a.root.rglob("*_cal.fits"):
-        if p.name in names:index.setdefault(p.name,p)
+    # Only probe explicitly supplied directories and exact product names.
+    # Never traverse the multi-terabyte JWST tree. Preserve the same nine
+    # products, loader, estimator, injection design and truth.
+    names={n for v in FILES.values() for n in v}
+    index={}
+    for d in a.cal_dir:
+        for n in sorted(names):
+            p=d/n
+            if p.is_file():index.setdefault(n,p)
+    say(f"CAL INPUT: {len(index)}/{len(names)} exact local files; remaining use bounded MAST range reads")
     old=archive._open_remote_cal
     def local_first(uri):
         n=str(uri).rsplit("/",1)[-1]
+        say("OPEN CAL "+n+(" LOCAL" if n in index else " REMOTE"))
         return fits.open(index[n],memmap=False,lazy_load_hdus=True) if n in index else old(uri)
     archive._open_remote_cal=local_first
     ex=[];measure=[];ctrl=[];coverage=[]
     for b in BANDS:
+        say("PREVIOUS PRODUCT LIST "+b)
         p=pd.read_csv(a.previous/b/"products.csv")
         p=p[p.productFilename.isin(FILES[b])].drop_duplicates("productFilename")
         need(set(p.productFilename)==set(FILES[b]),"Previous product list differs: "+b)
+        say("READING "+b+" ("+str(len(p))+" exact CAL products)")
         e,au=_load_all_covering(CID,RA,DEC,"early" if b=="F444W" else "late",b,p)
         coverage.extend(au);pd.DataFrame(coverage).to_csv(a.out/"coverage.csv",index=False)
         need({x.filename for x in e}==set(FILES[b]),"Cannot read exact measured CAL roster: "+b)
@@ -217,6 +231,7 @@ def main(a):
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--repo",type=Path,required=True);p.add_argument("--previous",type=Path,required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--root",type=Path,default=Path("/mnt/E_202/JWST"));p.add_argument("--sites",type=int,default=100)
+    p.add_argument("--cal-dir",type=Path,action="append",default=[],help="Exact flat local CAL directory; may repeat. No recursive scan.")
     a=p.parse_args();a.out.mkdir(parents=True,exist_ok=False);rc=0
     try:main(a)
     except Exception:
