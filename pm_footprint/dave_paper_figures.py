@@ -266,19 +266,20 @@ def coverage(a,s):
     any3=a4|a3|a1
     need(np.array_equal(any3,boolcol(d.i2d_ANY_3)) and abs(any3.mean()*100-58.292)<.002,"Unexpected operational footprint")
     code=a4.astype(int)+2*a3.astype(int)+4*a1.astype(int)
-    colors=["#dedede","#315e81","#b3844b","#86749b","#54866a","#a16c5b","#497d84","#333333"]
+    colors=["#e5e7eb","#f4a340","#79c7e9","#8b71d1","#f1d95c","#f08a85","#35b78f","#b73f85"]
+    motion_color="#d62828"
     names=["No eligible pair","F444W","F356W","F444W + F356W","F410M","F444W + F410M","F356W + F410M","All three"]
     fig,ax=plt.subplots(figsize=(6.2,5.35),layout="constrained")
     ax.scatter(d.ra_deg,d.dec_deg,c=code,s=2.4,marker="s",linewidths=0,
                cmap=ListedColormap(colors),norm=BoundaryNorm(np.arange(-.5,8.5,1),8),rasterized=True)
     cat=fixture().loc[IDS];ax.scatter(cat.ra_deg,cat.dec_deg,s=24,facecolors="none",edgecolors="#151515",lw=.7)
-    cat=fixture().loc[MOVERS];ax.scatter(cat.ra_deg,cat.dec_deg,s=65,marker="*",c=RED,edgecolors="white",lw=.5)
+    cat=fixture().loc[MOVERS];ax.scatter(cat.ra_deg,cat.dec_deg,s=65,marker="*",c=motion_color,edgecolors="white",lw=.5)
     ax.set(xlabel="RA (deg)",ylabel="Dec (deg)");ax.invert_xaxis()
     ax.set_aspect(1/np.cos(np.deg2rad(np.median(d.dec_deg))))
     from matplotlib.lines import Line2D
     handles=[Patch(facecolor=colors[i],label=names[i]) for i in sorted(set(code))]
     handles += [Line2D([],[],marker="o",ls="none",mfc="none",mec="#151515",ms=5,label="Other UCD candidates"),
-                Line2D([],[],marker="*",ls="none",mfc=RED,mec="white",ms=8,label="Significant motion")]
+                Line2D([],[],marker="*",ls="none",mfc=motion_color,mec="white",ms=8,label="Significant motion")]
     ax.legend(handles=handles,
               loc="upper center",bbox_to_anchor=(.5,-.12),ncol=3,frameon=False,fontsize=7)
     axis(ax);save(fig,a,"03_multi_epoch_coverage")
