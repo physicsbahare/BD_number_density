@@ -137,7 +137,7 @@ def cutouts(a,s):
     from astropy.wcs.utils import proj_plane_pixel_scales
     # Reuse the reviewed exact CRPIX correction, never trust blue native sky WCS.
     import sys
-    sys.path.insert(0,str(REPO/"bd_completeness"))
+    sys.path[:0]=[str(REPO),str(REPO/"bd_completeness")]
     from completeness01c_native_depth import corrected_wcs
     cat=fixture()
     base=a.root/"Zhenkai"
@@ -191,12 +191,23 @@ def cutouts(a,s):
         save(fig,a,"01_three_candidate_cutouts")
 
 def morphology(a,s):
-    d=s.read("Dave125_morphology_final.csv",a.morph)
+    if a.morph:
+        d=s.read("Dave125_morphology_final.csv",a.morph)
+    else:
+        final=HOME/"Dave125_morphology_final.csv"
+        previous=HOME/"Dave125_morphology_audit_v2/dave125_combined_review_NO_CUT.csv"
+        if final.is_file():
+            d=s.read(final.name,final)
+        elif previous.is_file():
+            print("Using archived morphology measurements; verifying frozen 125/20/7 selection",flush=True)
+            d=s.read(previous.name,previous)
+        else:
+            d=s.read("Dave125_morphology_final.csv",None)
     ids=numeric(d,["candidate_id","v13_id","id","Taiwan ID"]).astype(int)
     need(len(d)==125 and ids.nunique()==125 and set(ids)==set(fixture().index),"Wrong morphology sample")
     # Use the SExtractor MAG_AUTO coordinate on which the stellar locus was fitted.
-    m=numeric(d,["MAG_AUTO","mag_auto_sex","MAG_AUTO_sex","sex_mag_auto"])
-    w=numeric(d,["FWHM_arcsec","fwhm_arcsec_sex","FWHM_arcsec_sex"])
+    m=numeric(d,["MAG_AUTO_sex","sex_mag_auto","mag_auto_sex","MAG_AUTO"])
+    w=numeric(d,["FWHM_arcsec_sex","fwhm_arcsec_sex","FWHM_arcsec"])
     r=numeric(d,["rms_residual_over_local_mad","R_PSF","psf_residual","psf_resid","psf_residual_over_local_mad"])
     sigma=lambda x:np.sqrt(FLOOR**2+A**2*10**(.8*(x-25)))
     valid=m.notna()&w.notna()&(w>0)
