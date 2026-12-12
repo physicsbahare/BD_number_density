@@ -157,7 +157,8 @@ def cutouts(a,s):
             need(images[b].shape==shape,"Mosaic shapes differ")
             ws[b]=corrected_wcs(ws[b],ref,shape,b)
         s.used["cutout_mosaics"]=paths
-        fig,axs=plt.subplots(3,4,figsize=(7.0,5.25),gridspec_kw={"wspace":.045,"hspace":.055})
+        fig,axs=plt.subplots(3,4,figsize=(8.0,5.25),gridspec_kw={"wspace":.045,"hspace":.055})
+        fig.subplots_adjust(left=.21,right=.985,top=.95,bottom=.025)
         # Pixel-exact cutouts; no reprojection of the already aligned mosaics.
         n=int(round(2/scale.mean())); n+=1-n%2
         half=n//2
@@ -183,7 +184,9 @@ def cutouts(a,s):
                 ax.add_patch(Circle((half+x-ix,half+y-iy),.18/scale.mean(),fill=False,ec="white",lw=.75))
                 ax.set(xticks=[],yticks=[]);ax.set_xlim(-.5,n-.5);ax.set_ylim(-.5,n-.5)
                 if j==0:ax.set_title(b,pad=3)
-                if k==0:ax.set_ylabel(str(cid)+"\n"+str(C2025[j]),rotation=90,labelpad=7,fontsize=8)
+                if k==0:
+                    ax.set_ylabel(f"v13 ID: {cid}\nCOSMOS2025: {C2025[j]}",
+                                  rotation=0, ha="right", va="center", labelpad=8, fontsize=8)
                 if k==3:
                     length=.5/scale[0];xx=n-5;yy=5
                     ax.plot([xx-length,xx],[yy,yy],c="white",lw=1.2,solid_capstyle="butt")
