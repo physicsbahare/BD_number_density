@@ -270,7 +270,11 @@ def coverage(a,s):
     cat=fixture().loc[MOVERS];ax.scatter(cat.ra_deg,cat.dec_deg,s=65,marker="*",c=RED,edgecolors="white",lw=.5)
     ax.set(xlabel="RA (deg)",ylabel="Dec (deg)");ax.invert_xaxis()
     ax.set_aspect(1/np.cos(np.deg2rad(np.median(d.dec_deg))))
-    ax.legend(handles=[Patch(facecolor=colors[i],label=names[i]) for i in sorted(set(code))],
+    from matplotlib.lines import Line2D
+    handles=[Patch(facecolor=colors[i],label=names[i]) for i in sorted(set(code))]
+    handles += [Line2D([],[],marker="o",ls="none",mfc="none",mec="#151515",ms=5,label="Other retained"),
+                Line2D([],[],marker="*",ls="none",mfc=RED,mec="white",ms=8,label="Significant motion")]
+    ax.legend(handles=handles,
               loc="upper center",bbox_to_anchor=(.5,-.12),ncol=3,frameon=False,fontsize=7)
     axis(ax);save(fig,a,"03_multi_epoch_coverage")
 
@@ -293,7 +297,7 @@ def completeness(a,s):
     ax.fill_between(x,100*d.recovery_full_field_lower.to_numpy(float),100*d.recovery_full_field_upper.to_numpy(float),color=BLUE,alpha=.19,label="Unknown-site bounds")
     ax.plot(x,100*d.conditional_measured_recovery.to_numpy(float),"o-",c=BLUE,lw=1.2,ms=3.5,label="Measured sites")
     ax.axvline(26.2,c=".35",ls="--",lw=.8);ax.set(xlabel="F444W (AB mag)",ylabel="Detection recovery (%)",ylim=(0,103))
-    ax.legend(frameon=False,loc="lower left");ax.text(.03,.96,"(a)",transform=ax.transAxes,va="top")
+    ax.legend(frameon=False,loc="lower left");ax.text(.03,.88,"(a)",transform=ax.transAxes,va="top")
     ax=axs[1];x=r.mu.to_numpy(float)
     ax.fill_between(x,100*r.median_lower.to_numpy(float),100*r.median_upper.to_numpy(float),color=RED,alpha=.19,label="Held-out roster bounds")
     ax.plot(x,100*y,"o-",c=RED,lw=1.2,ms=3.5,label="Measured sites")
