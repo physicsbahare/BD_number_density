@@ -239,8 +239,8 @@ def morphology(a,s):
     ax.fill_between(grid,MU-3*sigma(grid),MU+3*sigma(grid),color=BLUE,alpha=.13,label="Stellar locus")
     ax.plot(grid,np.full_like(grid,MU),color=BLUE,ls="--",lw=.8)
     other=valid&~retained
-    ax.scatter(m[other],w[other],s=13,facecolors="none",edgecolors=GRAY,lw=.65,label="Other dropouts")
-    q=retained&~ids.isin(MOVERS);ax.scatter(m[q],w[q],s=26,c=BLUE,marker="o",label="Retained")
+    ax.scatter(m[other],w[other],s=13,facecolors="none",edgecolors=GRAY,lw=.65,label="Other F444W dropouts")
+    q=retained&~ids.isin(MOVERS);ax.scatter(m[q],w[q],s=30,facecolors="none",edgecolors=BLUE,lw=1.1,marker="o",label="Other UCD candidates")
     q=retained&ids.isin(MOVERS);ax.scatter(m[q],w[q],s=70,c=RED,marker="*",edgecolor="white",lw=.4,label="Significant motion")
     ax.set(xlabel="F444W MAG_AUTO (AB)",ylabel="FWHM (arcsec)")
     # All matched points visible; no arbitrary clipping.
@@ -252,6 +252,7 @@ def morphology(a,s):
     ax.scatter(m[retained&~ids.isin(MOVERS)],r[retained&~ids.isin(MOVERS)],s=25,c=BLUE)
     ax.scatter(m[retained&ids.isin(MOVERS)],r[retained&ids.isin(MOVERS)],s=65,c=RED,marker="*")
     ax.axhline(1.5,c=".3",ls="--",lw=.8);ax.set(xlabel="F444W MAG_AUTO (AB)",ylabel=r"$R_{\rm PSF}$")
+    ax.set_yscale("symlog",linthresh=1);ax.set_ylim(bottom=0)
     axis(ax);save(fig,a,"A1_psf_residual_optional")
 
 def coverage(a,s):
@@ -272,7 +273,7 @@ def coverage(a,s):
     ax.set_aspect(1/np.cos(np.deg2rad(np.median(d.dec_deg))))
     from matplotlib.lines import Line2D
     handles=[Patch(facecolor=colors[i],label=names[i]) for i in sorted(set(code))]
-    handles += [Line2D([],[],marker="o",ls="none",mfc="none",mec="#151515",ms=5,label="Other retained"),
+    handles += [Line2D([],[],marker="o",ls="none",mfc="none",mec="#151515",ms=5,label="Other UCD candidates"),
                 Line2D([],[],marker="*",ls="none",mfc=RED,mec="white",ms=8,label="Significant motion")]
     ax.legend(handles=handles,
               loc="upper center",bbox_to_anchor=(.5,-.12),ncol=3,frameon=False,fontsize=7)
