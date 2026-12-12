@@ -213,7 +213,9 @@ def morphology(a,s):
          "Frozen locus counts do not match 76/20/26; inspect saved MAG_AUTO/flags")
     # Verify boundaries against saved classifications. Do not create a new cut.
     need(((w[within]>=MU-3*sigma(m[within])-1e-6)&
-          (w[within]<=MU+3*sigma(m[within])+1e-6)).all(),"Saved locus differs from frozen formula")
+          (w[within]<=MU+3*sigma(m[within])+1e-6)).all() and
+         (w[below]<MU-3*sigma(m[below])+1e-6).all() and
+         (w[above]>MU+3*sigma(m[above])-1e-6).all(),"Saved locus differs from frozen formula")
     retained=within&(r<1.5)
     need(set(ids[retained])==set(IDS),"Seven-object roster mismatch")
     fig,ax=plt.subplots(figsize=(5.5,3.65),layout="constrained")
@@ -264,7 +266,7 @@ def coverage(a,s):
 def completeness(a,s):
     d=s.read("F444W_detection_completeness.csv",a.detection,["review_completeness05cd.zip"]).sort_values("mag")
     r=s.read("meeting_recovery_summary.csv",a.recovery,["review_Dave_matched_recovered.zip"])
-    c=s.read("conditional_measured_site_recovery.csv",a.conditional or (a.recovery if a.recovery and Path(a.recovery).is_dir() else None),["review_Dave_matched_recovered.zip"])
+    c=s.read("conditional_measured_site_recovery.csv",a.conditional or (a.recovery if a.recovery and (Path(a.recovery).is_dir() or Path(a.recovery).suffix==".zip") else None),["review_Dave_matched_recovered.zip"])
     r=r[(r.estimand=="heldout178_validated")&(r.band_second=="F356W")].sort_values("mu")
     c=c[(c.band_second=="F356W")&boolcol(c.QA_pass)&(c.mu>0)]
     need(len(r)>0 and (r.n_scenarios==25).all() and (r.n_sites==178).all(),"Wrong F356W recovery table")
