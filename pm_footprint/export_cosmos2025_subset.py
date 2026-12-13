@@ -19,7 +19,7 @@ from astropy.io import fits
 BANDS = ("f115w", "f150w", "f277w", "f444w", "f770w")
 META = ("ra", "dec", "type", "warn_flag", "flag_star", "flag_blend",
         "radius_sersic", "radius_sersic_err", "err_radius_sersic")
-Z_PATTERN = re.compile(r"^(?:z(?:phot|_phot|_best|_med|_median|_mode|_ml|_min|_max|_pdf|_spec|_lephare)(?:_.*)?|z|(?:lephare|lp)_(?:z.*|type|class)|(?:type|class)_lephare|(?:chi2|chi)_?(?:gal|star|qso)(?:_.*)?)$")
+Z_PATTERN = re.compile(r"^(?:z(?:final|phot|_phot|best|_best|med|_med|median|_median|mode|_mode|ml|_ml|min|_min|max|_max|pdf|_pdf|spec|_spec|_lephare)(?:_.*)?|z|(?:lephare|lp)_(?:z.*|type|class)|(?:type|class)_lephare|(?:chi2|chi)_?(?:gal|star|qso)(?:_.*)?)$")
 def wanted(name):
     n = name.lower()
     tokens = re.split(r"[_-]", n)
@@ -122,7 +122,7 @@ def main():
     missing = sorted(set(ids) - found)
     if missing:
         raise SystemExit(f"Missing IDs: {missing}. No output written; verify catalog/version.")
-    if not all("ra" in rows[i] and "dec" in rows[i] for i in ids):
+    if not all(rows[i].get("ra", "") != "" and rows[i].get("dec", "") != "" for i in ids):
         raise SystemExit("RA/Dec not found for all IDs. Verify primary photometry table.")
     for b in BANDS:
         flux = [f for f, src in provenance.items() if b in src["column"].lower().split("_") and "flux" in src["column"].lower().split("_") and not any(t in src["column"].lower().split("_") for t in ("err", "error", "unc", "sigma"))]
