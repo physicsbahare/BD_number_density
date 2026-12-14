@@ -194,6 +194,74 @@ def cutouts(a,s):
                     ax.text(xx-length/2,yy+2,'0.5"',ha="center",va="bottom",c="white",fontsize=7)
         save(fig,a,"01_three_candidate_cutouts")
 
+# Byte hash of the actual input recorded by the 2026-11-30 monotonic fit,
+# NOT the older, mismatching hash in freeze_manifest.json.
+LOCUS_CONTROL_SHA = "bba0072b013c01b8d1fed6ad124b911f6708a2529de40d9d75c77ad9fa5cdc78"
+
+def stellar_references(a,s,candidate_ids):
+    name="controls_primary.csv"
+    if a.controls:
+        p=a.controls.expanduser()
+        paths=[p/name if p.is_dir() else p]
+    else:
+        s.scan()
+        paths=list(s.index.get(name,[]))
+        roots=[HOME/"stellar_locus",HOME/"projects",HOME/"Brown_Dwarf_Search",
+               HOME/"Desktop/Projects",a.root/"Brown_Dwarf_Search",
+               a.root/"brown_dwarf_search",a.root/"stellar_locus",*a.search]
+        for root in roots:
+            if not root.is_dir():continue
+            for d,dirs,files in os.walk(root,followlinks=False):
+                depth=len(Path(d).relative_to(root).parts)
+                dirs[:]=[x for x in dirs if not x.startswith(".") and x not in
+                         {"cal_env","exact_repo","__pycache__","cache","raw","fits",
+                          "number_density_dependencies","node_modules","exposures"}
+                         and depth<7]
+                if name in files:paths.append(Path(d)/name)
+        paths=sorted(set(paths))
+    matches=[]
+    for p in paths:
+        if not p.is_file():continue
+        if p.suffix.lower()==".zip":
+            with zipfile.ZipFile(p) as z:
+                for member in z.namelist():
+                    if Path(member).name!=name:continue
+                    b=z.read(member)
+                    if hashlib.sha256(b).hexdigest()==LOCUS_CONTROL_SHA:
+                        matches.append((str(p)+"::"+member,b))
+        elif fingerprint(p)==LOCUS_CONTROL_SHA:
+            matches.append((str(p),p.read_bytes()))
+    need(matches,"Exact original controls_primary.csv not found (SHA256 "+LOCUS_CONTROL_SHA+
+         "). Use --controls /path/to/controls_primary.csv or ZIP containing it. "
+         "No substitute control sample is used. Checked: "+str([str(p) for p in paths]))
+    loc,b=matches[0]
+    d=pd.read_csv(BytesIO(b),dtype={"v13_id":str,"sky_tile":str})
+    required={"fit_primary","v13_id","sky_tile","mag_auto","fwhm_arcsec",
+              "y","evaluation_set","candidate_distance_arcsec"}
+    need(required.issubset(d.columns),"Original control schema incomplete")
+    flags=d.fit_primary.astype(str).str.lower()
+    need(flags.isin(["true","false","1","0","1.0","0.0"]).all(),"Unknown control fit flag")
+    t=d[flags.isin(["true","1","1.0"])].copy()
+    need(t.v13_id.notna().all() and not t.v13_id.duplicated().any(),"Invalid reference IDs")
+    need(t.y.eq(0).all() and t.evaluation_set.eq("not_test").all() and
+         t.candidate_distance_arcsec.ge(5).all(),"Reference eligibility mismatch")
+    need(not (set(t.sky_tile)&set(d.loc[d.evaluation_set.ne("not_test"),"sky_tile"])),
+         "Reference/evaluation spatial overlap")
+    m=pd.to_numeric(t.mag_auto,errors="coerce")
+    w=pd.to_numeric(t.fwhm_arcsec,errors="coerce")
+    g=t.sky_tile.fillna("").astype(str)
+    ok=np.isfinite(m)&np.isfinite(w)&(w>0)&g.ne("")
+    t=t[ok];m=m[ok];w=w[ok];g=g[ok]
+    need(len(t)==656 and g.nunique()==146,"Frozen 656-source / 146-group roster mismatch")
+    need(abs(float(np.median(w))-MU)<1e-12,"Frozen reference median mismatch")
+    need(not set(pd.to_numeric(t.v13_id,errors="raise").astype(int))&set(candidate_ids),
+         "Reference sample overlaps Dave photometric candidates; inspect before claiming independence")
+    s.used[name]={"path":loc,"sha256":LOCUS_CONTROL_SHA,"n_reference":656,
+                  "n_spatial_groups":146,"median_fwhm_arcsec":float(np.median(w)),
+                  "note":"Actual input SHA recorded by original fit; older freeze manifest differs."}
+    print("Verified original 656 stellar reference sources in 146 groups:",loc,flush=True)
+    return m.to_numpy(float),w.to_numpy(float)
+
 def morphology(a,s):
     if a.morph:
         d=s.read("Dave125_morphology_final.csv",a.morph)
@@ -233,22 +301,22 @@ def morphology(a,s):
          (w[above]>MU+3*sigma(m[above])-1e-6).all(),"Saved locus differs from frozen formula")
     retained=within&(r<1.5)
     need(set(ids[retained])==set(IDS),"Seven-object roster mismatch")
-    fig,ax=plt.subplots(figsize=(5.5,3.65),layout="constrained")
-    grid=np.linspace(float(m[valid].min())-.1,float(m[valid].max())+.1,400)
-    if a.controls:
-        c=pd.read_csv(a.controls)
-        cm=numeric(c,["MAG_AUTO","mag_auto"]);cw=numeric(c,["FWHM_arcsec","fwhm_arcsec"])
-        ok=cm.between(grid.min(),grid.max())&cw.notna()&(cw>0)
-        ax.scatter(cm[ok],cw[ok],s=4,c="#d8d8d8",alpha=.4,linewidths=0,rasterized=True,label="Reference stars")
-    ax.fill_between(grid,MU-3*sigma(grid),MU+3*sigma(grid),color=BLUE,alpha=.13,label="Stellar locus")
+    cm,cw=stellar_references(a,s,ids)
+    fig,ax=plt.subplots(figsize=(6.0,4.05),layout="constrained")
+    grid=np.linspace(min(float(m[valid].min()),float(cm.min()))-.1,
+                     max(float(m[valid].max()),float(cm.max()))+.1,500)
+    ax.fill_between(grid,MU-3*sigma(grid),MU+3*sigma(grid),
+                    color="#65a9d5",alpha=.23,label="Stellar locus",zorder=1)
+    ax.scatter(cm,cw,s=8,c="#797979",alpha=.38,linewidths=0,
+               rasterized=True,label="Stellar reference sources (656)",zorder=2)
     ax.plot(grid,np.full_like(grid,MU),color=BLUE,ls="--",lw=.8)
     other=valid&~retained
-    ax.scatter(m[other],w[other],s=13,facecolors="none",edgecolors=GRAY,lw=.65,label="Other F444W dropouts")
-    q=retained&~ids.isin(MOVERS);ax.scatter(m[q],w[q],s=30,facecolors="none",edgecolors=BLUE,lw=1.1,marker="o",label="Other UCD candidates")
-    q=retained&ids.isin(MOVERS);ax.scatter(m[q],w[q],s=70,c=RED,marker="*",edgecolor="white",lw=.4,label="Significant motion")
+    ax.scatter(m[other],w[other],s=17,facecolors="none",edgecolors="#555b66",lw=.75,label="Other F444W dropouts",zorder=3)
+    q=retained&~ids.isin(MOVERS);ax.scatter(m[q],w[q],s=36,facecolors="none",edgecolors="#0076ad",lw=1.25,marker="o",label="Other UCD candidates",zorder=4)
+    q=retained&ids.isin(MOVERS);ax.scatter(m[q],w[q],s=76,c="#d62828",marker="*",edgecolor="white",lw=.5,label="Significant motion",zorder=5)
     ax.set(xlabel="F444W MAG_AUTO (AB)",ylabel="FWHM (arcsec)")
-    # All matched points visible; no arbitrary clipping.
-    ax.legend(frameon=False,loc="best");axis(ax)
+    # All 656 references and 122 matched candidates are shown; no clipping.
+    ax.legend(frameon=False,loc="best",fontsize=7.5);axis(ax)
     save(fig,a,"02_stellar_locus")
     # Compact second view of the adopted residual cut, useful in appendix.
     fig,ax=plt.subplots(figsize=(4.3,2.7),layout="constrained")
@@ -348,7 +416,7 @@ def main():
     p.add_argument("--out",type=Path,default=ROOT/"Dave_PASP_figures")
     p.add_argument("--search",type=Path,action="append",default=[],help="Additional small result directory, may repeat")
     for k in ["morph","geometry","detection","recovery","conditional","controls"]:
-        p.add_argument("--"+k,type=Path,help="Explicit CSV path (or report directory; ZIP for detection/recovery)")
+        p.add_argument("--"+k,type=Path,help="Explicit CSV path or report directory; --controls also accepts a ZIP containing the original controls_primary.csv")
     p.add_argument("--only",nargs="+",choices=["cutouts","morphology","coverage","completeness","motion"])
     a=p.parse_args();a.out.mkdir(parents=True,exist_ok=True)
     s=Sources(a);status={}
