@@ -19,7 +19,7 @@ from scipy.stats import beta
 PIN="86914cddb088cd0172d43eaeb9c527cf7ed7cef4"
 FROZEN={
  387132: dict(primary="F410M",early="2023-04-12",late="2025-04-08",dt=1.992,mu=[-22.90,2.40],sig=[4.10,5.80],truth=[-22.90,2.40],counts=[4,2]),
- 1651050:dict(primary="F356W",early="2024-01-06",late="2025-05-20",dt=1.362,mu=[-55.20,16.40],sig=[11.50,10.00],truth=[-55.20,16.40],counts=[4,1]),
+ 1651050:dict(primary="F356W",early="2024-01-06",late="2025-05-20",dt=1.362,mu=[-55.20,16.40],sig=[11.50,10.00],truth=[-55.20,16.40],counts=[2,1]),
  423357:dict(primary="F356W",early="2023-04-11",late="2025-04-28",dt=2.047782,mu=[22.79,-18.77],sig=[3.85,5.10],truth=[22.494128,-21.726109],counts=[2,3])}
 REPO=Path(__file__).resolve().parents[1]
 
@@ -179,6 +179,7 @@ def main(a):
                     if b==primary:
                         entry["delta_from_frozen_mu"]=vec(r)-np.array(frozen["mu"])
                         entry["original_exposure_counts_match"]=[len(E["F444W"]),len(E[b])]==frozen["counts"]
+                        if cid==1651050:entry["frozen_count_source"]="Pinned data/two_pm_candidates_125.csv: 4 early covering, 2 usable; 4 late covering, 1 usable. Older text also discusses 4 early exposures in a separate robustness run."
                         entry["note"]="Same DQ-aware engine as 423357; differences are diagnostics, not automatic replacements. Visit match does not prove original exact file roster for older candidates."
                     status["pairs"][b]=entry
                 except Exception as exc:status["pairs"][b]={"status":"PAIR_FIT_FAILED","error":repr(exc)}
@@ -227,6 +228,7 @@ def main(a):
                     (out/"galaxy_error.txt").write_text(traceback.format_exc())
             js(dest/"observed_audit.json",status)
             if a.galaxy_only:
+                status["status"]="REAL_TARGET_AND_GALAXY_AUDIT_REPORTED"
                 result.append(status);continue
 
             # Primary and optional support share the same artificial sites
@@ -362,6 +364,8 @@ def main(a):
                 axs[0,0].legend(frameon=False,fontsize=7)
                 fig.savefig(dest/"centroid_comparison.pdf",bbox_inches="tight");plt.close(fig)
             status["status"]="AUDIT_REPORTED"
+            status["primary_injection_reported"]=status["pairs"][primary].get("injection_status")=="COMPLETED_WITH_REPORTED_FAILURES"
+            status["primary_galaxy_aggregate"]=status["pairs"][primary].get("galaxy",{}).get("mixed",{}).get("aggregate",{}).get("status")
         except Exception as exc:
             status["status"]="FAILED";status["error"]=repr(exc)
             (dest/"failure.txt").write_text(traceback.format_exc());traceback.print_exc()
@@ -373,7 +377,7 @@ def main(a):
     js(a.out/"three_mover_summary.json",result)
     if summary:pd.DataFrame(summary).to_csv(a.out/"three_mover_injection_summary.csv",index=False)
     # Review status distinguishes execution from scientific success.
-    failed=any(r.get("status")=="FAILED" for r in result)
+    failed=any(r.get("status")=="FAILED" or (not a.galaxy_only and not r.get("primary_injection_reported",False)) for r in result)
     return 1 if failed else 0
 
 if __name__=="__main__":
