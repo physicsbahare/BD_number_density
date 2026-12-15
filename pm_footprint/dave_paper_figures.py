@@ -131,7 +131,10 @@ def fixture():
     need(len(d)==125 and d.candidate_id.nunique()==125,"Wrong photometric roster")
     return d.set_index("candidate_id")
 
-def cutouts(a,s):
+def cutouts(a,s, candidate_ids=None, output_name="01_three_candidate_cutouts"):
+    candidate_ids = MOVERS if candidate_ids is None else list(candidate_ids)
+    need(bool(candidate_ids) and len(set(candidate_ids))==len(candidate_ids) and set(candidate_ids).issubset(IDS),"Invalid cutout roster")
+    c2025 = dict(zip(IDS,C2025))
     from astropy.io import fits
     from astropy.wcs import WCS
     from astropy.wcs.utils import proj_plane_pixel_scales
@@ -157,12 +160,12 @@ def cutouts(a,s):
             need(images[b].shape==shape,"Mosaic shapes differ")
             ws[b]=corrected_wcs(ws[b],ref,shape,b)
         s.used["cutout_mosaics"]=paths
-        fig,axs=plt.subplots(3,4,figsize=(7.0,5.25),gridspec_kw={"wspace":.06,"hspace":.08})
+        fig,axs=plt.subplots(len(candidate_ids),4,figsize=(7.0,1.75*len(candidate_ids)),squeeze=False,gridspec_kw={"wspace":.06,"hspace":.08})
         fig.subplots_adjust(left=.085,right=.985,top=.95,bottom=.025)
         # Pixel-exact cutouts; no reprojection of the already aligned mosaics.
         n=int(round(2/scale.mean())); n+=1-n%2
         half=n//2
-        for j,cid in enumerate(MOVERS):
+        for j,cid in enumerate(candidate_ids):
             ra,dec=cat.loc[cid,["ra_deg","dec_deg"]]
             x,y=ref.world_to_pixel_values(float(ra),float(dec));ix,iy=int(round(float(x))),int(round(float(y)))
             sl=np.s_[iy-half:iy+half+1,ix-half:ix+half+1]
@@ -185,14 +188,18 @@ def cutouts(a,s):
                 ax.set(xticks=[],yticks=[]);ax.set_xlim(-.5,n-.5);ax.set_ylim(-.5,n-.5)
                 if j==0:ax.set_title(b,pad=4,fontweight="bold")
                 if k==0:
-                    ax.set_ylabel(f"{cid}\nCOSMOS2025: {C2025[j]}",
+                    ax.set_ylabel(f"{cid}\nCOSMOS2025: {c2025[cid]}",
                                   rotation=90, ha="center", va="center", labelpad=13,
                                   fontsize=8, fontweight="bold", linespacing=1.2)
                 if k==3:
                     length=.5/scale[0];xx=n-5;yy=5
                     ax.plot([xx-length,xx],[yy,yy],c="white",lw=1.2,solid_capstyle="butt")
                     ax.text(xx-length/2,yy+2,'0.5"',ha="center",va="bottom",c="white",fontsize=7)
-        save(fig,a,"01_three_candidate_cutouts")
+        save(fig,a,output_name)
+
+def appendix_cutouts(a,s):
+    # Same rendering, WCS validation, and intensity normalization as Figure 3.
+    cutouts(a,s,[cid for cid in IDS if cid not in MOVERS],"A2_four_remaining_candidate_cutouts")
 
 # Byte hash of the actual input recorded by the 2026-11-30 monotonic fit,
 # NOT the older, mismatching hash in freeze_manifest.json.
@@ -417,10 +424,10 @@ def main():
     p.add_argument("--search",type=Path,action="append",default=[],help="Additional small result directory, may repeat")
     for k in ["morph","geometry","detection","recovery","conditional","controls"]:
         p.add_argument("--"+k,type=Path,help="Explicit CSV path or report directory; --controls also accepts a ZIP containing the original controls_primary.csv")
-    p.add_argument("--only",nargs="+",choices=["cutouts","morphology","coverage","completeness","motion"])
+    p.add_argument("--only",nargs="+",choices=["cutouts","appendix_cutouts","morphology","coverage","completeness","motion"])
     a=p.parse_args();a.out.mkdir(parents=True,exist_ok=True)
     s=Sources(a);status={}
-    for name,fn in [("cutouts",cutouts),("morphology",morphology),("coverage",coverage),("completeness",completeness),("motion",motion)]:
+    for name,fn in [("cutouts",cutouts),("appendix_cutouts",appendix_cutouts),("morphology",morphology),("coverage",coverage),("completeness",completeness),("motion",motion)]:
         if a.only and name not in a.only:continue
         try:fn(a,s);status[name]="OK"
         except Exception as e:
@@ -430,7 +437,7 @@ def main():
       "note":"No new injection or astrometric fitting. Optional individual displacement plots duplicate the combined plot."},indent=2)+"\n")
     print(json.dumps(status,indent=2),flush=True)
     # Archive only PDF files written by successful tasks and receipt; no FITS.
-    groups={"cutouts":["01_three_candidate_cutouts"],"morphology":["02_stellar_locus","A1_psf_residual_optional"],
+    groups={"cutouts":["01_three_candidate_cutouts"],"appendix_cutouts":["A2_four_remaining_candidate_cutouts"],"morphology":["02_stellar_locus","A1_psf_residual_optional"],
             "coverage":["03_multi_epoch_coverage"],"completeness":["04_detection_and_motion_recovery"],
             "motion":["05_three_candidate_astrometric_displacements",*["PM_"+str(i) for i in MOVERS]]}
     with zipfile.ZipFile(a.out/"Dave_PASP_figures.zip","w",zipfile.ZIP_DEFLATED) as z:
