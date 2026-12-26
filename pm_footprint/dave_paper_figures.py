@@ -383,12 +383,12 @@ def completeness(a,s):
     ax.fill_between(x,100*d.recovery_full_field_lower.to_numpy(float),100*d.recovery_full_field_upper.to_numpy(float),color=BLUE,alpha=.19,label="Unknown-site bounds")
     ax.plot(x,100*d.conditional_measured_recovery.to_numpy(float),"o-",c=BLUE,lw=1.2,ms=3.5,label="Measured sites")
     ax.axvline(26.2,c=".35",ls="--",lw=.8);ax.set(xlabel="F444W (AB mag)",ylabel="Detection recovery (%)",ylim=(0,103))
-    ax.legend(frameon=False,loc="lower left");ax.text(.03,.88,"(a)",transform=ax.transAxes,va="top")
+    ax.legend(frameon=False,loc="lower left");ax.text(.03,.88,"(a)",transform=ax.transAxes,va="top",fontweight="bold" if a.bold_labels else "normal")
     ax=axs[1];x=r.mu.to_numpy(float)
     ax.fill_between(x,100*r.median_lower.to_numpy(float),100*r.median_upper.to_numpy(float),color=RED,alpha=.19,label="Held-out roster bounds")
     ax.plot(x,100*y,"o-",c=RED,lw=1.2,ms=3.5,label="Measured sites")
     ax.set(xlabel=r"Injected motion (mas yr$^{-1}$)",ylabel="F356W motion recovery (%)",ylim=(0,103))
-    ax.legend(frameon=False,loc="lower right");ax.text(.03,.96,"(b)",transform=ax.transAxes,va="top")
+    ax.legend(frameon=False,loc="lower right");ax.text(.03,.96,"(b)",transform=ax.transAxes,va="top",fontweight="bold" if a.bold_labels else "normal")
     for ax in axs:axis(ax)
     save(fig,a,"04_detection_and_motion_recovery")
 
@@ -431,6 +431,7 @@ def main():
         p.add_argument("--"+k,type=Path,help="Explicit CSV path or report directory; --controls also accepts a ZIP containing the original controls_primary.csv")
     p.add_argument("--only",nargs="+",choices=["cutouts","appendix_cutouts","morphology","coverage","completeness","motion"])
     p.add_argument("--large-fonts",action="store_true",help="Larger publication text and spacing for morphology, coverage, motion and completeness; scientific inputs unchanged.")
+    p.add_argument("--bold-labels",action="store_true",help="Bold axis labels, panel titles and panel letters; keep ticks, legends and cutouts unchanged.")
     a=p.parse_args();a.out.mkdir(parents=True,exist_ok=True)
     s=Sources(a);status={}
     for name,fn in [("cutouts",cutouts),("appendix_cutouts",appendix_cutouts),("morphology",morphology),("coverage",coverage),("completeness",completeness),("motion",motion)]:
@@ -439,6 +440,8 @@ def main():
             # Keep the original cutout styling; scope all typography changes to plots.
             style = {"font.size":11,"axes.labelsize":12,"axes.titlesize":12,
                      "xtick.labelsize":11,"ytick.labelsize":11,"legend.fontsize":10.5} if a.large_fonts and name not in ("cutouts","appendix_cutouts") else {}
+            if a.bold_labels and name not in ("cutouts","appendix_cutouts"):
+                style.update({"axes.labelweight":"bold","axes.titleweight":"bold"})
             with plt.rc_context(style):
                 fn(a,s)
             status[name]="OK"
@@ -446,7 +449,7 @@ def main():
             status[name]="FAILED: "+str(e);traceback.print_exc()
     (a.out/"figure_receipt.json").write_text(json.dumps({"status":status,"sources":s.used,
       "motion_values_source":"README 2026-12-11; apparent displacements, no distance correction",
-      "large_fonts":a.large_fonts,
+      "large_fonts":a.large_fonts,"bold_labels":a.bold_labels,
       "note":"No new injection or astrometric fitting. Optional individual displacement plots duplicate the combined plot."},indent=2)+"\n")
     print(json.dumps(status,indent=2),flush=True)
     # Archive only PDF files written by successful tasks and receipt; no FITS.
