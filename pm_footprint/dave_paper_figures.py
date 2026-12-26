@@ -309,7 +309,8 @@ def morphology(a,s):
     retained=within&(r<1.5)
     need(set(ids[retained])==set(IDS),"Seven-object roster mismatch")
     cm,cw=stellar_references(a,s,ids)
-    fig,ax=plt.subplots(figsize=(6.0,4.05),layout="constrained")
+    # Render the large-font version at the intended single-column scale.
+    fig,ax=plt.subplots(figsize=(3.45,3.8) if a.large_fonts else (6.0,4.05),layout="constrained")
     grid=np.linspace(min(float(m[valid].min()),float(cm.min()))-.1,
                      max(float(m[valid].max()),float(cm.max()))+.1,500)
     ax.fill_between(grid,MU-3*sigma(grid),MU+3*sigma(grid),
@@ -323,7 +324,11 @@ def morphology(a,s):
     q=retained&ids.isin(MOVERS);ax.scatter(m[q],w[q],s=76,c="#d62828",marker="*",edgecolor="white",lw=.5,label="Significant motion",zorder=5)
     ax.set(xlabel="F444W MAG_AUTO (AB)",ylabel="FWHM (arcsec)")
     # All 656 references and 122 matched candidates are shown; no clipping.
-    ax.legend(frameon=False,loc="best",fontsize=7.5);axis(ax)
+    if a.large_fonts:
+        ax.legend(frameon=False,loc="upper center",bbox_to_anchor=(.5,-.25),fontsize=9.5,ncol=1)
+    else:
+        ax.legend(frameon=False,loc="best",fontsize=7.5)
+    axis(ax)
     save(fig,a,"02_stellar_locus")
     # Compact second view of the adopted residual cut, useful in appendix.
     fig,ax=plt.subplots(figsize=(4.3,2.7),layout="constrained")
@@ -356,7 +361,7 @@ def coverage(a,s):
     handles += [Line2D([],[],marker="o",ls="none",mfc="none",mec="#151515",ms=5,label="Other UCD candidates"),
                 Line2D([],[],marker="*",ls="none",mfc=motion_color,mec="white",ms=8,label="Significant motion")]
     ax.legend(handles=handles,
-              loc="upper center",bbox_to_anchor=(.5,-.12),ncol=3,frameon=False,fontsize=7)
+              loc="upper center",bbox_to_anchor=(.5,-.15 if a.large_fonts else -.12),ncol=2 if a.large_fonts else 3,frameon=False,fontsize=11 if a.large_fonts else 7)
     axis(ax);save(fig,a,"03_multi_epoch_coverage")
 
 def completeness(a,s):
@@ -373,7 +378,7 @@ def completeness(a,s):
     need(len(p)==1 and abs(p.conditional_measured_recovery.iloc[0]-.978864)<.0001,"Wrong detection run")
     q=r[np.isclose(r.mu,23)]
     need(len(q)==1 and abs(q.median_lower.iloc[0]-.2772)<.001,"Wrong validated motion run")
-    fig,axs=plt.subplots(1,2,figsize=(7.0,3.0),layout="constrained")
+    fig,axs=plt.subplots(1,2,figsize=(7.0,3.5 if a.large_fonts else 3.0),layout="constrained")
     x=d.mag.to_numpy(float);ax=axs[0]
     ax.fill_between(x,100*d.recovery_full_field_lower.to_numpy(float),100*d.recovery_full_field_upper.to_numpy(float),color=BLUE,alpha=.19,label="Unknown-site bounds")
     ax.plot(x,100*d.conditional_measured_recovery.to_numpy(float),"o-",c=BLUE,lw=1.2,ms=3.5,label="Measured sites")
@@ -391,7 +396,7 @@ def motion(a,s):
     # A data-based replacement for distance-dependent difference-image figures.
     # Plot the measured displacement and marginal component errors; origin is
     # the reference epoch by definition, not an invented centroid.
-    fig,axs=plt.subplots(1,3,figsize=(7.0,2.65),layout="constrained",sharex=True,sharey=True)
+    fig,axs=plt.subplots(1,3,figsize=(7.0,3.2 if a.large_fonts else 2.65),layout="constrained",sharex=True,sharey=True)
     for ax,cid in zip(axs,MOVERS):
         e,n,se,sn,dt,b=PM[cid]
         dx,dy=e*dt,n*dt;ex,ey=se*dt,sn*dt
@@ -401,7 +406,7 @@ def motion(a,s):
         ax.errorbar(dx,dy,xerr=ex,yerr=ey,fmt="o",c=RED,ms=4,capsize=2,lw=.9,zorder=5,label=b)
         ax.set_title(str(cid),pad=4);ax.set_xlabel("East offset (mas)")
         ax.set_aspect("equal");ax.set_xlim(-115,115);ax.set_ylim(-115,115)
-        ax.legend(frameon=False,loc="lower left",fontsize=7);axis(ax)
+        ax.legend(frameon=False,loc="lower left",fontsize=10 if a.large_fonts else 7);axis(ax)
     axs[0].set_ylabel("North offset (mas)")
     save(fig,a,"05_three_candidate_astrometric_displacements")
     # Also export one figure per source for a layout retaining the original
@@ -425,15 +430,23 @@ def main():
     for k in ["morph","geometry","detection","recovery","conditional","controls"]:
         p.add_argument("--"+k,type=Path,help="Explicit CSV path or report directory; --controls also accepts a ZIP containing the original controls_primary.csv")
     p.add_argument("--only",nargs="+",choices=["cutouts","appendix_cutouts","morphology","coverage","completeness","motion"])
+    p.add_argument("--large-fonts",action="store_true",help="Larger publication text and spacing for morphology, coverage, motion and completeness; scientific inputs unchanged.")
     a=p.parse_args();a.out.mkdir(parents=True,exist_ok=True)
     s=Sources(a);status={}
     for name,fn in [("cutouts",cutouts),("appendix_cutouts",appendix_cutouts),("morphology",morphology),("coverage",coverage),("completeness",completeness),("motion",motion)]:
         if a.only and name not in a.only:continue
-        try:fn(a,s);status[name]="OK"
+        try:
+            # Keep the original cutout styling; scope all typography changes to plots.
+            style = {"font.size":11,"axes.labelsize":12,"axes.titlesize":12,
+                     "xtick.labelsize":11,"ytick.labelsize":11,"legend.fontsize":10.5} if a.large_fonts and name not in ("cutouts","appendix_cutouts") else {}
+            with plt.rc_context(style):
+                fn(a,s)
+            status[name]="OK"
         except Exception as e:
             status[name]="FAILED: "+str(e);traceback.print_exc()
     (a.out/"figure_receipt.json").write_text(json.dumps({"status":status,"sources":s.used,
       "motion_values_source":"README 2026-12-11; apparent displacements, no distance correction",
+      "large_fonts":a.large_fonts,
       "note":"No new injection or astrometric fitting. Optional individual displacement plots duplicate the combined plot."},indent=2)+"\n")
     print(json.dumps(status,indent=2),flush=True)
     # Archive only PDF files written by successful tasks and receipt; no FITS.
