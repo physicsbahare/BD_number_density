@@ -325,7 +325,7 @@ def morphology(a,s):
     ax.set(xlabel="F444W MAG_AUTO (AB)",ylabel="FWHM (arcsec)")
     # All 656 references and 122 matched candidates are shown; no clipping.
     if a.large_fonts:
-        ax.legend(frameon=False,loc="upper center",bbox_to_anchor=(.5,-.25),fontsize=9.5,ncol=1)
+        ax.legend(frameon=False,loc="upper right",fontsize=7.0,ncol=1,handlelength=1.5,handletextpad=.5,borderaxespad=.4,labelspacing=.35)
     else:
         ax.legend(frameon=False,loc="best",fontsize=7.5)
     axis(ax)
